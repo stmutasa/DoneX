@@ -64,6 +64,7 @@ vi.mock("@/lib/ai", () => ({
   },
   refreshFallbackModel: async () => undefined,
   sweepAutoDismissable: () => 0,
+  expireStaleInbox: () => 0,
   triageInboxItem: async () => undefined,
 }));
 

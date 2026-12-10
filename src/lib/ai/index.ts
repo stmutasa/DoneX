@@ -22,6 +22,7 @@ export {
   generateWeekAhead,
   generateTaskBreakdown,
   generateWeeklyReview,
+  expireStaleInbox,
   sweepAutoDismissable,
   triageInboxItem,
 } from "@/lib/ai/generate";

@@ -975,6 +975,27 @@ async function triageOnce(id: string): Promise<InboxItem> {
   return inboxRepo.get(id) ?? { ...item, suggestion };
 }
 
+/** How long an item may wait in the inbox before it is cleared away. */
+export const INBOX_EXPIRY_DAYS = 7;
+
+/**
+ * Clears inbox items that have waited a week without being acted on. They
+ * move to History, marked as expired, where Restore brings them back for
+ * another week. Nothing is learned from this: it says nothing about whether
+ * triage was right. Returns how many it cleared.
+ */
+export function expireStaleInbox(now: Date = new Date(), days = INBOX_EXPIRY_DAYS): number {
+  const stale = inboxRepo.waitingSince(new Date(now.getTime() - days * 86_400_000).toISOString());
+  for (const item of stale) {
+    inboxRepo.setSuggestion(item.id, {
+      ...(item.suggestion ?? { action: "ignore", reason: "" }),
+      expired: true,
+    });
+    inboxRepo.resolve(item.id, "dismissed");
+  }
+  return stale.length;
+}
+
 /**
  * Closes out gmail items that already carry a "nothing to do here" verdict but
  * were left sitting in the inbox (pre-1.2 triage, or older failures). Returns

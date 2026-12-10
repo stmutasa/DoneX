@@ -1206,6 +1206,13 @@ export const inboxRepo = {
     ) as InboxRow[];
     return rows.map(rowToInbox);
   },
+  /** Items still waiting that landed at or before `cutoffIso`, however many. */
+  waitingSince(cutoffIso: string): InboxItem[] {
+    const rows = getDb()
+      .prepare("SELECT * FROM inbox_items WHERE status='new' AND created_at <= ?")
+      .all(cutoffIso) as InboxRow[];
+    return rows.map(rowToInbox);
+  },
   get(id: string): InboxItem | null {
     const r = getDb().prepare("SELECT * FROM inbox_items WHERE id=?").get(id) as
       | InboxRow
@@ -1243,13 +1250,14 @@ export const inboxRepo = {
       .prepare("UPDATE inbox_items SET suggestion=? WHERE id=?")
       .run(JSON.stringify(suggestion), id);
   },
-  /** Bring a resolved/dismissed item back to the inbox for fresh triage. */
+  /** Bring a resolved/dismissed item back to the inbox for fresh triage. Its
+   *  week in the inbox starts again from now. */
   restore(id: string): void {
     getDb()
       .prepare(
-        "UPDATE inbox_items SET status='new', suggestion=NULL, resolved_task_id=NULL WHERE id=?"
+        "UPDATE inbox_items SET status='new', suggestion=NULL, resolved_task_id=NULL, created_at=? WHERE id=?"
       )
-      .run(id);
+      .run(nowIso(), id);
   },
   resolve(id: string, status: "resolved" | "dismissed", resolvedTaskId?: string | null): void {
     getDb()

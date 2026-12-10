@@ -280,6 +280,8 @@ export default function InboxPage() {
                         {item.fromLabel} · {relativeTime(item.receivedAt)}
                         {item.suggestion?.updatedTaskTitle
                           ? ` · AI: ${item.suggestion.reason || `updated — ${item.suggestion.updatedTaskTitle}`}`
+                          : item.suggestion?.expired
+                            ? " · cleared after a week"
                           : item.suggestion?.autoDismissed
                             ? ` · AI: ${
                                 item.suggestion.duplicateOfTitle

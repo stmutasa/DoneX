@@ -313,6 +313,11 @@ Each item gets an AI suggestion: *"Looks like an appointment → task: 'Dental
 cleaning' Tue 3:00 PM."* One tap on **Add task** and it's scheduled. Or send it
 to a note, or **Dismiss**. Empty inbox = a small moment of peace.
 
+Anything still waiting a week after it arrived is cleared on its own, so the
+list doesn't fill up with things you've decided to ignore. It moves to
+**History**, marked *cleared after a week*, and **Restore** brings it back for
+another week.
+
 ---
 
 ### Deadlines and priorities on what triage finds

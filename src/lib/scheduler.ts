@@ -18,6 +18,7 @@ import {
   generateBriefing,
   generateJointDigest,
   generateWeeklyReview,
+  expireStaleInbox,
   refreshFallbackModel,
   sweepAutoDismissable,
   triageInboxItem,
@@ -244,6 +245,8 @@ async function runInboxJobs(): Promise<void> {
   inboxBusy = true;
   try {
     const settings = settingsRepo.getApp();
+    // A week in the inbox without being acted on is long enough: clear it.
+    expireStaleInbox();
     await runGmailScan(settings);
     await runScheduledTriage(settings, new Date());
   } catch (err) {
