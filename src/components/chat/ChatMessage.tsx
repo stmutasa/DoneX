@@ -1,6 +1,5 @@
 "use client";
 
-import { motion } from "framer-motion";
 import type { ChatRole, ToolActivity } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { IconCheck, IconX } from "@/components/ui/icons";
@@ -20,12 +19,10 @@ export function ToolChips({ tools }: { tools: ToolChipState[] }) {
   return (
     <div className="mt-1.5 flex flex-wrap gap-1.5">
       {tools.map((t, i) => (
-        <motion.span
+        <span
           key={`${t.label}-${i}`}
-          initial={{ opacity: 0, y: 4 }}
-          animate={{ opacity: 1, y: 0 }}
           className={cn(
-            "inline-flex items-center gap-1 rounded-full border px-2 py-1 text-[11.5px] font-medium",
+            "inline-flex animate-fade-in items-center gap-1 rounded-full border px-2 py-1 text-[11.5px] font-medium",
             t.status === "ok" && "border-stroke bg-sunken text-muted",
             t.status === "start" && "border-stroke bg-sunken text-faint",
             t.status === "error" && "border-danger/30 bg-danger/10 text-danger",
@@ -39,7 +36,7 @@ export function ToolChips({ tools }: { tools: ToolChipState[] }) {
             <Spinner className="h-2.5 w-2.5 border" />
           )}
           {t.label}
-        </motion.span>
+        </span>
       ))}
     </div>
   );
@@ -77,13 +74,7 @@ export function ChatBubble({
 }) {
   const isUser = role === "user";
   return (
-    <motion.div
-      layout="position"
-      initial={{ opacity: 0, y: 8 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ type: "spring", stiffness: 420, damping: 36 }}
-      className={cn("flex w-full", isUser ? "justify-end" : "justify-start")}
-    >
+    <div className={cn("flex w-full", isUser ? "justify-end" : "justify-start")}>
       <div className={cn("max-w-[85%] sm:max-w-[75%]", isUser && "items-end")}>
         <div
           className={cn(
@@ -104,6 +95,6 @@ export function ChatBubble({
           </p>
         ) : null}
       </div>
-    </motion.div>
+    </div>
   );
 }

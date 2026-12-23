@@ -167,6 +167,25 @@ describe("recurring events", () => {
   });
 });
 
+describe("a few dates of someone else's series", () => {
+  it("all show, though the feed never has the series itself", () => {
+    const date = (day: string, title: string) => `
+      UID:class
+      RECURRENCE-ID;TZID=America/New_York:${day}T090000
+      DTSTART;TZID=America/New_York:${day}T090000
+      DTEND;TZID=America/New_York:${day}T100000
+      SUMMARY:${title}
+    `;
+    const events = eventsFromIcs(feed(date("20261026", "Class 1"), date("20261028", "Class 2"), date("20261030", "Class 3")), WEEK);
+    expect(events.map((e) => [e.title, e.start.slice(0, 10)])).toEqual([
+      ["Class 1", "2026-10-26"],
+      ["Class 2", "2026-10-28"],
+      ["Class 3", "2026-10-30"],
+    ]);
+    expect(new Set(events.map((e) => e.id)).size).toBe(3);
+  });
+});
+
 describe("cancelled events", () => {
   it("are left out", () => {
     const events = eventsFromIcs(

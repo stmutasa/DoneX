@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  wallClockAt,
+  offsetZone,
   offsetGapHours,
   activeTrip,
   classify,
@@ -12,6 +12,7 @@ import {
   zoneOffsetMinutes,
 } from "@/lib/trips";
 import type { CalendarEvent } from "@/lib/types";
+import { localDateKey, localTimeKey } from "@/lib/utils";
 
 const ev = (title: string, start: string, end: string): CalendarEvent => ({
   id: `${title}-${start}`,
@@ -174,23 +175,21 @@ describe("offsetOf", () => {
   });
 });
 
-describe("wallClockAt", () => {
-  it("reads the clock where you actually are", () => {
-    // 10:30 UTC is 06:30 in New York (-4) and 05:30 in Dallas (-5)
-    const at = new Date("2026-09-05T10:30:00Z");
-    expect(wallClockAt(at, -240).time).toBe("06:30");
-    expect(wallClockAt(at, -300).time).toBe("05:30");
+describe("offsetZone", () => {
+  it("writes minutes east of UTC as a fixed-offset zone", () => {
+    expect(offsetZone(540)).toBe("+09:00");
+    expect(offsetZone(330)).toBe("+05:30");
+    expect(offsetZone(-600)).toBe("-10:00");
+    expect(offsetZone(-210)).toBe("-03:30");
+    expect(offsetZone(0)).toBe("+00:00");
   });
 
-  it("rolls the date and weekday over with the clock", () => {
-    const nearMidnight = new Date("2026-09-05T03:30:00Z"); // Saturday in UTC
-    const home = wallClockAt(nearMidnight, -240); // 23:30 Friday in New York
-    expect(home.dateKey).toBe("2026-09-04");
-    expect(home.weekday).toBe(5);
-  });
-
-  it("works east of UTC too", () => {
-    expect(wallClockAt(new Date("2026-09-05T22:00:00Z"), 120).time).toBe("00:00");
+  it("reads the clock where you actually are, and the day with it", () => {
+    const at = new Date("2026-09-05T03:30:00Z"); // Saturday in UTC
+    const there = (offset: number) => [localDateKey(at, offsetZone(offset)), localTimeKey(at, offsetZone(offset))];
+    expect(there(-240)).toEqual(["2026-09-04", "23:30"]); // still Friday in New York
+    expect(there(-300)).toEqual(["2026-09-04", "22:30"]); // and in Dallas
+    expect(there(120)).toEqual(["2026-09-05", "05:30"]);
   });
 });
 

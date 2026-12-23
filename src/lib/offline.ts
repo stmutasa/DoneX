@@ -6,7 +6,8 @@
  * from the service-worker cache are passed through `applyOutboxOverlay`, which
  * replays the queue on top of them — so what you see offline includes what
  * you did offline. `syncOutbox` replays the queue against the real API once
- * the connection returns, mapping offline ids to server ids as creates land.
+ * the connection returns. Every write in it can safely be sent twice: each
+ * carries an id, and the server makes a change it has seen only once (once.ts).
  *
  * The queue is shared by every tab and every sign-in on the device, so:
  * - each op records the role that queued it and replays only under a session
@@ -18,7 +19,7 @@
  * Everything else degrades to read-only offline, by design.
  */
 import type { SessionRole, Task, TaskDraft } from "@/lib/types";
-import { addDaysToDateKey, isoFromLocal, localDateKey } from "@/lib/utils";
+import { OP_HEADER, addDaysToDateKey, isoFromLocal, localDateKey, newId } from "@/lib/utils";
 
 export type OutboxKind = "task-create" | "task-complete" | "task-update" | "task-delete";
 
@@ -29,7 +30,7 @@ export interface OutboxOp {
   url: string;
   /** JSON body as originally sent (null for DELETE) */
   body: string | null;
-  /** for creates: the client-generated id the UI is showing */
+  /** for creates: the id the UI is showing */
   offlineId?: string;
   /** for creates: the synthesized task, so the overlay can render it */
   synth?: Task;
@@ -38,6 +39,10 @@ export interface OutboxOp {
   role?: SessionRole;
   /** queued before this device knew who was signed in; the next live sign-in adopts it */
   roleUnknown?: true;
+  /** went out at least once, so the server may have it even though no answer came back */
+  sent?: true;
+  /** for changes to a server task: it as last listed, so lists it wasn't in can show it */
+  base?: Task;
 }
 
 const QUEUE_KEY = "donex.outbox.v1";
@@ -45,6 +50,7 @@ const MAP_KEY = "donex.outbox.map.v1";
 const ROLE_KEY = "donex.outbox.role.v1";
 const LEASE_KEY = "donex.outbox.lease.v1";
 const SYNC_LOCK = "donex-outbox-sync";
+/** Earlier versions gave new tasks an id of their own, and mapped it to the server's. */
 const OFFLINE_ID_PREFIX = "off_";
 
 /** The service worker's cache of last-known reads and pages (public/sw.js). */
@@ -268,14 +274,6 @@ export function outboxSyncing(): boolean {
   return syncing;
 }
 
-export function newOfflineId(): string {
-  return `${OFFLINE_ID_PREFIX}${crypto.randomUUID()}`;
-}
-
-export function isOfflineId(id: string): boolean {
-  return id.startsWith(OFFLINE_ID_PREFIX);
-}
-
 // ── Classification: which failed writes can be queued? ─────────────────────
 
 export function classifyRequest(method: string, url: string): OutboxKind | null {
@@ -289,17 +287,41 @@ export function classifyRequest(method: string, url: string): OutboxKind | null 
   return null;
 }
 
+/** The server's quick-add parser. It is big, so no page waits for it: AppShell
+ *  asks for it once things are quiet, and from then on it is there offline. */
+export const loadParser = () => import("@/lib/quickparse").then((m) => m.parseQuickAdd);
+
+/** What the server will make of a quick add, so that offline it sits under its own date. */
+export async function readQuick(body: string | undefined): Promise<TaskDraft | undefined> {
+  const { quick, space, tz: phone } = parseBody<{ quick?: unknown; space?: unknown; tz?: string }>(body ?? null) ?? {};
+  if (typeof quick !== "string") return undefined;
+  try {
+    // Not for long: until the change is queued, closing the app loses it.
+    const parseQuickAdd = await Promise.race([
+      loadParser(),
+      new Promise<never>((_, giveUp) => setTimeout(giveUp, 2_000)),
+    ]);
+    const tz = appZone ?? Intl.DateTimeFormat().resolvedOptions().timeZone;
+    return parseQuickAdd(quick, tz, undefined, space !== "joint" && activeRole() !== "partner", phone || tz).draft;
+  } catch {
+    // Not loaded before the connection went: the words are the title.
+    return undefined;
+  }
+}
+
 /** Build the synthesized Task an offline create shows until it syncs. */
 export function synthesizeTask(
   body: Record<string, unknown>,
   offlineId: string,
   createdBy: SessionRole = "owner",
+  /** for a quick create: what readQuick made of it */
+  read?: TaskDraft,
 ): Task {
   const now = new Date().toISOString();
   const quick = typeof body.quick === "string" ? body.quick.trim() : null;
-  // A quick create is parsed on the server, which ignores body.projectId, so
-  // the synthesized task doesn't carry it either.
-  const draft = (quick ? { title: quick } : body) as unknown as Partial<TaskDraft>;
+  const draft = (
+    quick ? { title: quick, ...read, projectId: body.projectId } : body
+  ) as unknown as Partial<TaskDraft>;
   return {
     id: offlineId,
     title: (draft.title ?? "").toString().trim() || "New task",
@@ -357,13 +379,44 @@ function offlineSnapshot(id: string): Task | null {
 }
 
 /**
+ * What to do with a write while the phone counts as online. Changes to the
+ * same task can still be queued (one dropped request is enough): sent now,
+ * this one would overtake them and an older edit would land on top of it, or
+ * it would name a task the server hasn't heard of. `wait` says to queue it
+ * behind them. Offline ids whose create has landed become the server's, as
+ * the page may still be showing the old one.
+ */
+export function settleWrite(
+  method: string,
+  url: string,
+  body: string | undefined,
+): { url: string; body: string | undefined; wait: boolean } {
+  const map = readJson<Record<string, string>>(MAP_KEY, {});
+  ({ url, body } = swapIds(url, body, map));
+  const id = classifyRequest(method, url) ? url.split("/")[3] : null;
+  const wait =
+    id !== null &&
+    ownOps(loadQueue()).some((op) =>
+      op.offlineId
+        ? op.offlineId === id || !!body?.includes(op.offlineId)
+        : swapIds(op.url, null, map).url.split("/")[3] === id,
+    );
+  return { url, body, wait };
+}
+
+// Tasks as the server last listed them (see OutboxOp.base).
+const lastListed = new Map<string, Task>();
+
+/**
  * Queue a failed write and hand back the payload the caller expected.
- * Returns null when the request isn't one we know how to queue.
+ * Returns null when the request isn't one we know how to queue. `sent` says
+ * the request did go out, and only its answer is missing.
  */
 export function enqueueFailedRequest(
   method: string,
   url: string,
   body: string | undefined,
+  { sent = false, read, opId }: { sent?: boolean; read?: TaskDraft; opId?: string } = {},
 ): unknown | null {
   const kind = classifyRequest(method, url);
   if (!kind) return null;
@@ -377,7 +430,7 @@ export function enqueueFailedRequest(
 
   const role = activeRole();
   const op: OutboxOp = {
-    id: crypto.randomUUID(),
+    id: opId ?? newId(),
     kind,
     method: method as OutboxOp["method"],
     url,
@@ -386,21 +439,35 @@ export function enqueueFailedRequest(
   };
   if (role) op.role = role;
   else op.roleUnknown = true;
+  if (sent) op.sent = true;
 
   let response: unknown;
   if (kind === "task-create") {
-    const offlineId = newOfflineId();
-    op.offlineId = offlineId;
+    const id = typeof parsed.id === "string" ? parsed.id : newId();
+    op.offlineId = id;
     // Quick-adds re-parse on the server at sync time; anchor relative dates
     // ("tomorrow") to when the words were typed, not when the sync happens.
-    if (typeof parsed.quick === "string") {
-      op.body = JSON.stringify({ ...parsed, capturedAt: op.queuedAt });
-    }
-    op.synth = synthesizeTask(parsed, offlineId, role ?? "owner");
+    const typed = typeof parsed.quick === "string" ? { capturedAt: op.queuedAt } : {};
+    op.body = JSON.stringify({ ...parsed, id, ...typed });
+    op.synth = synthesizeTask(parsed, id, role ?? "owner", read);
     response = { task: op.synth };
   } else if (kind === "task-complete") {
     const id = url.split("/")[3];
     response = { task: { id } as Task, recurred: false, changed: true };
+    // The due it was ticked at is only this device's reading of a task the
+    // server doesn't have yet; a mismatch must not have the tick refused.
+    if (offlineSnapshot(id)) {
+      delete parsed.expectedDueAt;
+      op.body = JSON.stringify(parsed);
+    }
+    // Ticked and unticked before either went out: there is nothing to tell
+    // the server. Sent as a pair they would still move a repeat on a day.
+    const last = ownOps(loadQueue()).findLast((o) => o.kind === kind && o.url === url);
+    const done = parsed.done !== false;
+    if (last && !last.sent && (parseBody<{ done?: boolean }>(last.body)?.done !== false) !== done) {
+      removeOp(last.id);
+      return response;
+    }
   } else if (kind === "task-update") {
     const id = url.split("/")[3];
     // A task created offline is known in full here, so hand all of it back
@@ -410,6 +477,8 @@ export function enqueueFailedRequest(
     response = { ok: true };
   }
 
+  const base = kind === "task-create" ? undefined : lastListed.get(url.split("/")[3]);
+  if (base) op.base = base;
   updateQueue((ops) => [...ops, op]);
   return response;
 }
@@ -513,16 +582,26 @@ export function applyOps<T>(key: string, data: T, ops: OutboxOp[]): T {
 
   const scope = listScope(key);
   let tasks = record.tasks.slice();
-  // Offline-created tasks as the ops so far leave them, so a later edit can
-  // bring one into a list its first version didn't belong in.
-  const created = new Map<string, Task>();
+  // Every touched task as the ops so far leave it, so a change can bring one
+  // into a list it wasn't in: offline-created, or moved from another list.
+  const known = new Map<string, Task>();
+  // Subtasks aren't rows of their own; they sit in their parent's.
+  const inParent = (id: string, change: (sub: Task) => Task[]) => {
+    tasks = tasks.map((t) =>
+      t.subtasks?.some((sub) => sub.id === id)
+        ? { ...t, subtasks: t.subtasks.flatMap((sub) => (sub.id === id ? change(sub) : [sub])) }
+        : t,
+    );
+  };
 
-  const change = (id: string, patch: Partial<Task>) => {
+  const change = (op: OutboxOp, patch: Partial<Task>) => {
+    const id = op.url.split("/")[3];
+    inParent(id, (sub) => [{ ...sub, ...patch, id: sub.id }]);
     const listed = tasks.find((t) => t.id === id);
-    const base = listed ?? created.get(id);
+    const base = listed ?? known.get(id) ?? op.base;
     if (!base) return;
     const next = { ...base, ...patch, id: base.id } as Task;
-    if (created.has(id)) created.set(id, next);
+    known.set(id, next);
     if (listed) {
       tasks = matchesList(next, scope, new Set(Object.keys(patch)))
         ? tasks.map((t) => (t.id === id ? next : t))
@@ -536,17 +615,24 @@ export function applyOps<T>(key: string, data: T, ops: OutboxOp[]): T {
     const id = op.url.split("/")[3];
     if (op.kind === "task-create" && op.synth) {
       const synth = op.synth;
-      created.set(synth.id, synth);
-      if (!tasks.some((t) => t.id === synth.id) && matchesList(synth, scope)) {
+      known.set(synth.id, synth);
+      if (synth.parentId) {
+        tasks = tasks.map((t) =>
+          t.id === synth.parentId && !t.subtasks?.some((sub) => sub.id === synth.id)
+            ? { ...t, subtasks: [...(t.subtasks ?? []), synth] }
+            : t,
+        );
+      } else if (!tasks.some((t) => t.id === synth.id) && matchesList(synth, scope)) {
         tasks = [synth, ...tasks];
       }
     } else if (op.kind === "task-complete") {
       const done = parseBody<{ done?: boolean }>(op.body)?.done !== false;
-      change(id, { status: done ? "done" : "open", completedAt: done ? op.queuedAt : null });
+      change(op, { status: done ? "done" : "open", completedAt: done ? op.queuedAt : null });
     } else if (op.kind === "task-update") {
-      change(id, parseBody<Partial<Task>>(op.body) ?? {});
+      change(op, parseBody<Partial<Task>>(op.body) ?? {});
     } else if (op.kind === "task-delete") {
-      created.delete(id);
+      known.delete(id);
+      inParent(id, () => []);
       tasks = tasks.filter((t) => t.id !== id);
     }
   }
@@ -555,6 +641,9 @@ export function applyOps<T>(key: string, data: T, ops: OutboxOp[]): T {
 }
 
 export function applyOutboxOverlay<T>(key: string, data: T): T {
+  if (/^\/api\/tasks(\?|$)/.test(key)) {
+    for (const t of (data as { tasks?: Task[] } | null)?.tasks ?? []) lastListed.set(t.id, t);
+  }
   const ops = ownOps(queue);
   if (ops.length === 0) return data;
   return applyOps(key, data, ops);
@@ -564,12 +653,19 @@ export function applyOutboxOverlay<T>(key: string, data: T): T {
 
 /** Substitute freshly-minted server ids anywhere an offline id appears. */
 export function rewriteIds(op: OutboxOp, map: Record<string, string>): OutboxOp {
-  let { url, body } = op;
+  return { ...op, ...swapIds(op.url, op.body, map) };
+}
+
+function swapIds<B extends string | null | undefined>(
+  url: string,
+  body: B,
+  map: Record<string, string>,
+): { url: string; body: B } {
   for (const [offline, real] of Object.entries(map)) {
     url = url.split(offline).join(real);
-    if (body) body = body.split(offline).join(real);
+    if (body) body = body.split(offline).join(real) as B;
   }
-  return { ...op, url, body };
+  return { url, body };
 }
 
 export interface SyncResult {
@@ -700,34 +796,27 @@ async function replay(renew: () => void): Promise<SyncResult> {
       seen.add(next.id);
 
       let op = rewriteIds(next, map);
-      if (op.kind !== "task-create" && op.url.includes(OFFLINE_ID_PREFIX)) {
-        // Its create is still queued (another role's, waiting for them): it
-        // waits too. A create that was dropped means it can never succeed.
-        const waiting = queued.some(
-          (o) => o.kind === "task-create" && !!o.offlineId && op.url.includes(o.offlineId),
-        );
-        if (!waiting) {
-          removeOp(next.id);
-          dropped += 1;
-        }
-        continue;
-      }
-      // A tick on a task created offline was checked against the synthesized
-      // due, which the server's own parse need not share; don't let that
-      // mismatch skip the tick.
+      // Its create is still queued (another role's, waiting for them), so it
+      // waits too.
+      if (queued.some((o) => o !== next && !!o.offlineId && op.url.includes(o.offlineId))) continue;
       const tick = op.kind === "task-complete" ? parseBody<Record<string, unknown>>(op.body) : null;
-      if (tick && "expectedDueAt" in tick && next.url.includes(OFFLINE_ID_PREFIX)) {
-        delete tick.expectedDueAt;
-        op = { ...op, body: JSON.stringify(tick) };
+      if (tick) {
+        // Earlier versions queued it as they did for any task (see enqueueFailedRequest).
+        if (next.url.includes(OFFLINE_ID_PREFIX)) delete tick.expectedDueAt;
+        // When it was ticked, not when it synced: a repeat moves on from that
+        // day, and the Logbook files it there.
+        op = { ...op, body: JSON.stringify({ ...tick, at: op.queuedAt }) };
       }
+      updateQueue((ops) => ops.map((o) => (o.id === next.id ? { ...o, sent: true } : o)));
 
       let res: Response;
       try {
         res = await fetch(op.url, {
           method: op.method,
           credentials: "same-origin",
-          headers: op.body ? { "content-type": "application/json" } : undefined,
+          headers: { ...(op.body ? { "content-type": "application/json" } : {}), [OP_HEADER]: op.id },
           body: op.body ?? undefined,
+          signal: AbortSignal.timeout(20_000), // or one that is never answered holds up all the others
         });
       } catch {
         break; // still offline — try again later
@@ -743,7 +832,7 @@ async function replay(renew: () => void): Promise<SyncResult> {
           }
         }
         if (clearedUnder(epoch, next.id)) break;
-        if (serverId && op.offlineId) {
+        if (serverId && op.offlineId && serverId !== op.offlineId) {
           map[op.offlineId] = serverId;
           // Merge: entries written since this replay read the map stay.
           writeJson(MAP_KEY, {
@@ -864,8 +953,20 @@ function askWorker(worker: ServiceWorker, message: unknown, timeoutMs = 2_000): 
   });
 }
 
+/** What the service worker last kept of a read, if that was today. */
+export async function keptAnswer<T>(url: string): Promise<T | undefined> {
+  try {
+    const copy = await caches.match(url, { cacheName: DATA_CACHE });
+    const at = new Date(copy?.headers.get("date") ?? NaN);
+    if (!copy || at.toDateString() !== new Date().toDateString()) return undefined;
+    return (await copy.json()) as T;
+  } catch {
+    return undefined; // no caches here (an insecure page, tests), or a broken entry
+  }
+}
+
 /** Drop every cached read and page, so the next person on this device sees none of them. */
-async function clearCachedReads(): Promise<void> {
+export async function clearCachedReads(): Promise<void> {
   try {
     const worker =
       typeof navigator !== "undefined" && "serviceWorker" in navigator

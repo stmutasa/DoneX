@@ -1,9 +1,10 @@
 "use client";
 
 import { useEffect, useState } from "react";
-import { motion } from "framer-motion";
 import { ApiError, authApi } from "@/lib/api";
+import { clearCachedReads } from "@/lib/offline";
 import { forgetPushOnServer } from "@/lib/pushClient";
+import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/Button";
 import { PIN_MIN, PinPad } from "./PinPad";
 
@@ -13,13 +14,15 @@ export function LoginForm() {
   const [busy, setBusy] = useState(false);
   const [shake, setShake] = useState(0);
 
-  // A device at the PIN pad has no session, so it should get no pushes. This
-  // also catches one whose session ended without a sign-out here (revoked,
-  // expired, or signed out before pushes followed sessions). Only the
-  // server's row goes: the browser stays subscribed, so whoever signs in next
-  // gets their own notifications here without turning them on again.
+  // A device at the PIN pad has no session, so it should get no pushes and
+  // hold no copy of anyone's list. This also catches one whose session ended
+  // without a sign-out here (revoked, expired, or signed out before pushes
+  // followed sessions). For pushes only the server's row goes: the browser
+  // stays subscribed, so whoever signs in next gets their own notifications
+  // here without turning them on again.
   useEffect(() => {
     void forgetPushOnServer();
+    void clearCachedReads();
   }, []);
 
   const submit = async () => {
@@ -52,12 +55,7 @@ export function LoginForm() {
         <p className="mt-1.5 text-[14px] text-muted">Welcome back.</p>
       </div>
 
-      <motion.div
-        key={shake}
-        animate={shake ? { x: [0, -9, 8, -6, 4, 0] } : undefined}
-        transition={{ duration: 0.42 }}
-        className="card p-6"
-      >
+      <div key={shake} className={cn("card p-6", shake > 0 && "animate-shake")}>
         <PinPad label="Enter PIN" value={pin} onChange={setPin} onSubmit={submit} />
 
         {error ? (
@@ -75,7 +73,7 @@ export function LoginForm() {
         >
           Unlock
         </Button>
-      </motion.div>
+      </div>
     </div>
   );
 }

@@ -6,6 +6,8 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
 import {
+  SnapshotError,
+  addSnapshot,
   daysSinceBackup,
   deleteSnapshot,
   listSnapshots,
@@ -46,21 +48,20 @@ export async function GET(req: NextRequest) {
   });
 }
 
-const PostSchema = z.object({ kind: z.enum(["manual"]).optional() });
-
+/** Take a backup now or, given a file, put a downloaded one back on the list. */
 export async function POST(req: NextRequest) {
   const gate = await requireOwner();
   if (gate) return gate;
 
-  const parsed = PostSchema.safeParse(await req.json().catch(() => ({})));
-  if (!parsed.success) return NextResponse.json({ error: "Invalid body" }, { status: 400 });
-
   try {
-    return NextResponse.json({ ok: true, snapshot: runBackup("manual") });
+    const file = req.headers.get("content-type")?.includes("octet-stream")
+      ? Buffer.from(await req.arrayBuffer())
+      : null;
+    return NextResponse.json({ ok: true, snapshot: file ? addSnapshot(file) : runBackup("manual") });
   } catch (err) {
     return NextResponse.json(
       { error: err instanceof Error ? err.message : "Backup failed" },
-      { status: 500 },
+      { status: err instanceof SnapshotError ? 400 : 500 },
     );
   }
 }

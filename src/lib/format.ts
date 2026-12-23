@@ -1,17 +1,9 @@
 /**
  * Client-safe date & label helpers. Pure formatting — no Node imports.
  */
-import {
-  differenceInCalendarDays,
-  endOfISOWeek,
-  format,
-  isSameYear,
-  setISOWeek,
-  setISOWeekYear,
-  startOfISOWeek,
-} from "date-fns";
-import type { RecurrenceRule } from "@/lib/types";
-import { PRIORITY_MAP, PRIORITY_RE, PROJECT_RE, TAG_RE, maskLinks } from "@/lib/quickTokens";
+import { differenceInCalendarDays, format, isSameYear } from "date-fns";
+import { weekRange } from "@/lib/reviewWeek";
+import type { LogbookDay, RecurrenceRule, Task, TaskDraft } from "@/lib/types";
 import { localDateKey, localTimeKey } from "@/lib/utils";
 
 export function toDate(value: string | Date): Date {
@@ -40,7 +32,7 @@ export function dateKey(value: string | Date = new Date()): string {
 const DISPLAY_TZ_KEY = "donex.displayTz";
 
 /** The zone, or null when it is empty or one this runtime doesn't know. */
-function knownZone(tz: string | null | undefined): string | null {
+export function knownZone(tz: string | null | undefined): string | null {
   if (!tz) return null;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
@@ -77,6 +69,14 @@ export function setDisplayTimeZone(tz: string | null): void {
   }
   // Told after the current render, since this may be called from one.
   queueMicrotask(() => zoneListeners.forEach((listener) => listener()));
+}
+
+/** This device's zone, asked anew each time: an installed app stays open across a flight. */
+export const phoneZone = (): string => Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+/** Minutes east of UTC here, while this device's clock isn't home's. Undefined at home. */
+export function awayOffset(now = new Date()): number | undefined {
+  return displayTz && localTimeKey(now, displayTz) !== format(now, "HH:mm") ? -now.getTimezoneOffset() : undefined;
 }
 
 // Unset is null (not the device's resolved zone): allDayKey then reads in the device's own zone.
@@ -139,15 +139,6 @@ export function timeLabel(value: string | Date): string {
   const d = toDate(value);
   if (!isValidDate(d)) return "";
   return format(d, "h:mm a");
-}
-
-/** "09:00" → "9:00 AM" */
-export function clockLabel(hhmm: string): string {
-  const [h, m] = hhmm.split(":").map(Number);
-  if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
-  const suffix = h >= 12 ? "PM" : "AM";
-  const hour = h % 12 === 0 ? 12 : h % 12;
-  return `${hour}:${String(m).padStart(2, "0")} ${suffix}`;
 }
 
 export function isOverdue(dueAt: string | null, allDay = false): boolean {
@@ -213,6 +204,22 @@ export function dayHeading(key: string): string {
   return isSameYear(d, new Date()) ? format(d, "EEE, MMM d") : format(d, "MMM d, yyyy");
 }
 
+/** Set for a time on this phone's own day. (A deadline is on Today well before its day.) */
+export function atTimeToday(task: Pick<Task, "dueAt" | "dueKind" | "allDay">, now = new Date()): boolean {
+  return !task.allDay && task.dueKind !== "by" && !!task.dueAt && dateKey(task.dueAt) === dateKey(now);
+}
+
+/** The Logbook by this phone's own days: the server sends it by home's, and each
+ *  row says its time on this clock. */
+export function onThisClock(days: LogbookDay[]): LogbookDay[] {
+  const own = new Map<string, LogbookDay["entries"]>();
+  for (const entry of days.flatMap((day) => day.entries)) {
+    const key = dateKey(entry.completedAt);
+    if (!own.get(key)?.push(entry)) own.set(key, [entry]);
+  }
+  return [...own].map(([dateLocal, entries]) => ({ dateLocal, entries }));
+}
+
 /** "August" or "August 2027" */
 export function monthHeading(key: string): string {
   const d = keyToDate(key);
@@ -258,14 +265,9 @@ export function greeting(value: Date = new Date()): string {
 
 /** "2026-W32" → "Aug 3 – Aug 9" */
 export function weekRangeLabel(weekKey: string): string {
-  const [yearPart, weekPart] = weekKey.split("-W");
-  const year = Number(yearPart);
-  const week = Number(weekPart);
-  if (Number.isNaN(year) || Number.isNaN(week)) return weekKey;
-  const anchor = setISOWeek(setISOWeekYear(new Date(year, 0, 4), year), week);
-  const start = startOfISOWeek(anchor);
-  const end = endOfISOWeek(anchor);
-  return `${format(start, "MMM d")} – ${format(end, "MMM d")}`;
+  const week = weekRange(weekKey);
+  if (!week) return weekKey;
+  return `${format(keyToDate(week.from), "MMM d")} – ${format(keyToDate(week.to), "MMM d")}`;
 }
 
 const WEEKDAY_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
@@ -313,12 +315,19 @@ export function describeRecurrence(rule: RecurrenceRule | null | undefined): str
   }
 }
 
-/** Local datetime-input value ("2026-08-08T15:00") from an ISO instant */
-export function toDateTimeInput(iso: string | null): string {
-  if (!iso) return "";
-  const d = toDate(iso);
-  if (!isValidDate(d)) return "";
-  return format(d, "yyyy-MM-dd'T'HH:mm");
+/**
+ * "By Tomorrow 5:00 PM · Every week": when a quick add is due, or "". Away, a
+ * time also says what it comes to at home, for one that is due after the way back.
+ */
+export function whenLabel(d: Pick<TaskDraft, "dueAt" | "allDay" | "dueKind" | "recurrence">): string {
+  const due = d.dueAt && `${d.dueKind === "by" ? "By " : ""}${dueLabel(d.dueAt, d.allDay)}`;
+  const atHome =
+    d.dueAt &&
+    !d.allDay &&
+    displayTz &&
+    awayOffset() !== undefined &&
+    `${toDate(d.dueAt).toLocaleTimeString("en-US", { timeZone: displayTz, hour: "numeric", minute: "2-digit" })} at home`;
+  return [due, atHome, d.recurrence && describeRecurrence(d.recurrence)].filter(Boolean).join(" · ");
 }
 
 export function toDateInput(iso: string | null): string {
@@ -326,79 +335,4 @@ export function toDateInput(iso: string | null): string {
   const d = toDate(iso);
   if (!isValidDate(d)) return "";
   return format(d, "yyyy-MM-dd");
-}
-
-/** date/datetime input value → ISO instant */
-export function fromDateInput(value: string, allDay: boolean): string | null {
-  if (!value) return null;
-  const d = allDay ? new Date(`${value}T00:00:00`) : new Date(value);
-  return isValidDate(d) ? d.toISOString() : null;
-}
-
-// ── Quick-add preview (client mirror of the server parser) ────────────────
-
-export interface QuickPreview {
-  title: string;
-  project: string | null;
-  tags: string[];
-  priority: 0 | 1 | 2 | 3 | null;
-  when: string | null;
-}
-
-const WHEN_PATTERNS: [RegExp, string][] = [
-  [/\btoday\b/i, "Today"],
-  [/\btomorrow\b|\btmr\b/i, "Tomorrow"],
-  [/\btonight\b/i, "Tonight"],
-  [/\bnext week\b/i, "Next week"],
-  [/\bmon(day)?\b/i, "Monday"],
-  [/\btue(s|sday)?\b/i, "Tuesday"],
-  [/\bwed(nesday)?\b/i, "Wednesday"],
-  [/\bthu(r|rs|rsday)?\b/i, "Thursday"],
-  [/\bfri(day)?\b/i, "Friday"],
-  [/\bsat(urday)?\b/i, "Saturday"],
-  [/\bsun(day)?\b/i, "Sunday"],
-  [/\b(at\s*)?\d{1,2}(:\d{2})?\s?(am|pm)\b/i, "Timed"],
-];
-
-/** Lightweight, display-only. The server does the real parsing, with the
- *  same token grammar (quickTokens.ts), so the chips match what is saved. */
-export function parseQuickPreview(raw: string): QuickPreview {
-  const input = raw.normalize("NFC");
-  // Links are hidden while reading, as on the server, so no chip comes from one.
-  const { masked, unmask } = maskLinks(input);
-  const tags: string[] = [];
-  let project: string | null = null;
-  let priority: QuickPreview["priority"] = null;
-
-  const scanned = masked
-    .replace(TAG_RE, (_m, _s, name: string) => {
-      tags.push(name);
-      return " ";
-    })
-    .replace(PROJECT_RE, (_m, _s, quoted: string | undefined, word: string | undefined) => {
-      const name = unmask((quoted ?? word ?? "").trim());
-      if (name && project === null) project = name;
-      return " ";
-    })
-    .replace(PRIORITY_RE, (_m, _s, token: string) => {
-      if (priority === null) priority = PRIORITY_MAP[token.toLowerCase()] ?? null;
-      return " ";
-    })
-    .replace(/\s+/g, " ")
-    .trim();
-  let title = unmask(scanned);
-
-  let when: string | null = null;
-  for (const [re, label] of WHEN_PATTERNS) {
-    if (re.test(scanned)) {
-      when = label;
-      break;
-    }
-  }
-  if (!title) title = input.trim();
-  return { title, project, tags, priority, when };
-}
-
-export function pluralize(n: number, one: string, many = `${one}s`): string {
-  return `${n} ${n === 1 ? one : many}`;
 }

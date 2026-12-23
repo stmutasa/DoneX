@@ -2,7 +2,8 @@ import fs from "fs";
 import os from "os";
 import path from "path";
 import Database from "better-sqlite3";
-import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import type { Task } from "@/lib/types";
 
 // Routes read the session through auth; a test picks the role it acts as.
 const session = vi.hoisted(() => ({ role: "owner" as "owner" | "partner" }));
@@ -102,6 +103,17 @@ describe("setDone", () => {
     expect(count()).toBe(0);
   });
 
+  it("counts a tick sent late from when it was made", () => {
+    // Ticked offline yesterday at 10 PM, and only now delivered.
+    const madeAt = isoFromLocal(addDaysToDateKey(today(), -1), "22:00", TZ);
+    const due = isoFromLocal(addDaysToDateKey(today(), -1), "00:00", TZ);
+    const t = tasksRepo.create({ title: "meds", dueAt: due, allDay: true, recurrence: { freq: "daily" } });
+    const { task } = tasksRepo.setDone(t.id, true, { at: madeAt });
+    expect(task?.dueAt).toBe(isoFromLocal(today(), "00:00", TZ));
+    const logged = db.prepare("SELECT completed_at, date_local FROM completions WHERE task_id=?").get(t.id);
+    expect(logged).toEqual({ completed_at: madeAt, date_local: addDaysToDateKey(today(), -1) });
+  });
+
   it("never deletes a repeat's history when asked to reopen it", () => {
     const due = new Date(Date.now() + 3_600_000).toISOString();
     const t = tasksRepo.create({ title: "bins", dueAt: due, recurrence: { freq: "weekly" } });
@@ -151,6 +163,9 @@ describe("setDone", () => {
   });
 
   it("keeps a monthly repeat on its day after a short month", () => {
+    // Ticked in January: once the due date is past, the repeat catches up to today.
+    vi.useFakeTimers({ toFake: ["Date"], now: new Date("2027-01-15T17:00:00Z") });
+    onTestFinished(() => void vi.useRealTimers());
     const jan31 = isoFromLocal("2027-01-31", "09:00", TZ);
     const t = tasksRepo.create({ title: "rent", dueAt: jan31, recurrence: { freq: "monthly" } });
     const feb = tasksRepo.setDone(t.id, true).task!;
@@ -303,6 +318,31 @@ describe("logbook", () => {
   });
 });
 
+describe("ticking a list on its card", () => {
+  it("changes that item alone, and the note keeps its place", async () => {
+    const { PATCH } = await import("@/app/api/notes/[id]/route");
+    const patch = (id: string, body: unknown) =>
+      PATCH(req(`/api/notes/${id}`, { method: "PATCH", body }), { params: Promise.resolve({ id }) });
+    const items = ["milk", "eggs", "bread"].map((text) => ({ id: text, text, done: false }));
+    const list = notesRepo.create({ title: "Shop", kind: "checklist", items });
+
+    for (const id of ["milk", "bread"]) {
+      const res = await patch(list.id, { tick: { id, done: true } });
+      expect(res.status).toBe(200);
+    }
+    // An item added elsewhere since stays, though the card never saw it.
+    notesRepo.update(list.id, { items: [...notesRepo.get(list.id)!.items, { id: "tea", text: "tea", done: false }] });
+    const { updatedAt } = notesRepo.get(list.id)!;
+    await patch(list.id, { tick: { id: "milk", done: false } });
+
+    const now = notesRepo.get(list.id)!;
+    expect(now.items.map((i) => [i.text, i.done])).toEqual([["milk", false], ["eggs", false], ["bread", true], ["tea", false]]);
+    expect(now.updatedAt).toBe(updatedAt);
+    expect((await patch(list.id, { tick: { id: "gone", done: true } })).status).toBe(404);
+    notesRepo.remove(list.id);
+  });
+});
+
 describe("notes search", () => {
   it("matches checklist text, never the JSON around it, and takes % literally", () => {
     notesRepo.create({
@@ -383,6 +423,28 @@ describe("routes", () => {
     expect(repos.projectsRepo.get(task.projectId!)?.name).toBe("family");
   });
 
+  it("never files a task under a project that was deleted in the meantime", async () => {
+    const { POST } = await import("@/app/api/tasks/route");
+    const { PATCH } = await import("@/app/api/tasks/[id]/route");
+    const gone = repos.projectsRepo.create({ name: "Shed" });
+    const kept = repos.projectsRepo.create({ name: "Garden" });
+    repos.projectsRepo.remove(gone.id);
+    const res = await POST(req("/api/tasks", { method: "POST", body: { title: "Buy hinges", projectId: gone.id } }));
+    const { task } = (await res.json()) as { task: { id: string; projectId: string | null } };
+    expect(task.projectId).toBeNull();
+    expect(tasksRepo.list({ view: "anytime", excludeProjects: true }).map((t) => t.id)).toContain(task.id);
+
+    const move = (projectId: string | null) =>
+      PATCH(req(`/api/tasks/${task.id}`, { method: "PATCH", body: { projectId, notes: "brass" } }), params(task.id));
+    await move(kept.id);
+    expect(tasksRepo.get(task.id)?.projectId).toBe(kept.id);
+    // The rest of the edit still counts, and the task stays where it was.
+    expect((await move(gone.id)).status).toBe(200);
+    expect(tasksRepo.get(task.id)).toMatchObject({ projectId: kept.id, notes: "brass" });
+    await move(null);
+    expect(tasksRepo.get(task.id)?.projectId).toBeNull();
+  });
+
   it("lets a partner add subtasks under joint tasks only", async () => {
     const { POST } = await import("@/app/api/tasks/route");
     const joint = tasksRepo.create({ title: "Vacation", space: "joint" });
@@ -409,6 +471,69 @@ describe("routes", () => {
     );
     expect(res.status).toBe(404);
     expect(tasksRepo.get(t.id)?.parentId).toBeNull();
+  });
+
+  it("keeps every field a task can have, whichever way it comes in", async () => {
+    const project = repos.projectsRepo.create({ name: "Garden" });
+    const parent = tasksRepo.create({ title: "Spring" });
+    const fields = {
+      notes: "by the gate",
+      priority: 2,
+      dueAt: "2026-05-04T13:00:00.000Z",
+      dueKind: "by",
+      allDay: false,
+      projectId: project.id,
+      tags: ["outside"],
+      parentId: parent.id,
+      recurrence: { freq: "weekly", interval: 2, byWeekday: [1] },
+      location: { name: "Nursery", address: "1 Elm St", lat: 40.7, lng: -74 },
+    };
+    const { POST } = await import("@/app/api/tasks/route");
+    const { PATCH } = await import("@/app/api/tasks/[id]/route");
+    const { POST: resolve } = await import("@/app/api/inbox/[id]/resolve/route");
+    const made = await POST(req("/api/tasks", { method: "POST", body: { title: "Plant bulbs", ...fields } }));
+    expect(((await made.json()) as { task: Task }).task).toMatchObject(fields);
+
+    const plain = tasksRepo.create({ title: "Plant bulbs" });
+    await PATCH(req(`/api/tasks/${plain.id}`, { method: "PATCH", body: fields }), params(plain.id));
+    expect(tasksRepo.get(plain.id)).toMatchObject(fields);
+
+    const item = repos.inboxRepo.create({ source: "quick", content: "bulbs?" })!;
+    const body = { action: "task", task: { title: "Plant bulbs", ...fields } };
+    const res = await resolve(req(`/api/inbox/${item.id}/resolve`, { method: "POST", body }), params(item.id));
+    const { taskId } = (await res.json()) as { taskId: string };
+    expect(tasksRepo.get(taskId)).toMatchObject({ ...fields, notes: expect.stringContaining("by the gate") });
+  });
+
+  it("never sends the private push key with the settings", async () => {
+    const { GET } = await import("@/app/api/settings/route");
+    repos.settingsRepo.updateApp({ vapid: { publicKey: "pub", privateKey: "never-leaves" } });
+    const text = await (await GET()).text();
+    expect(text).toContain("notifications");
+    expect(text).not.toContain("never-leaves");
+    expect(text).not.toContain("vapid");
+  });
+
+  it("adds a task once, however often it is sent", async () => {
+    const { POST } = await import("@/app/api/tasks/route");
+    const id = "6f1c1f5e-7d43-4c8b-9f0e-2b8f7f0a1c11";
+    const send = () => POST(req("/api/tasks", { method: "POST", body: { id, quick: "Buy stamps #Errands" } }));
+    const first = (await (await send()).json()) as { task: Task };
+    tasksRepo.setDone(id, true);
+    const again = (await (await send()).json()) as { task: Task };
+    expect(first.task).toMatchObject({ id, title: "Buy stamps" });
+    expect(again.task).toMatchObject({ id, status: "done" });
+    session.role = "partner";
+    expect((await send()).status).toBe(404);
+  });
+
+  it("saves a new note once, with what was typed since the first try", async () => {
+    const { POST } = await import("@/app/api/notes/route");
+    const id = "0b5a3f0c-3f0e-4a53-8a51-0f3f5d2b7a22";
+    const send = (content: string) => POST(req("/api/notes", { method: "POST", body: { id, content } }));
+    await send("milk");
+    await send("milk, eggs");
+    expect(notesRepo.list().filter((n) => n.content.startsWith("milk"))).toMatchObject([{ id, content: "milk, eggs" }]);
   });
 
   it("records a partner's tick as the partner's", async () => {
@@ -579,14 +704,14 @@ describe("review fixes", () => {
   });
 
   it("clears hand-offs the subtask backfill moves to personal", async () => {
-    const { alignSubtaskSpaces } = await import("@/lib/db");
+    const { mendTasks } = await import("@/lib/db");
     db.prepare(
       "INSERT INTO tasks(id,title,space,created_at,updated_at) VALUES('al-parent','mine','personal','x','x')"
     ).run();
     db.prepare(
       "INSERT INTO tasks(id,title,space,assigned_to,parent_id,created_at,updated_at) VALUES('al-child','kid','joint','partner','al-parent','x','x')"
     ).run();
-    expect(alignSubtaskSpaces()).toBeGreaterThanOrEqual(1);
+    mendTasks();
     const child = tasksRepo.get("al-child")!;
     expect(child.space).toBe("personal");
     expect(child.assignedTo).toBeNull();

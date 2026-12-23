@@ -1,7 +1,5 @@
 "use client";
 
-import { motion } from "framer-motion";
-import { useId } from "react";
 import { cn } from "@/lib/utils";
 
 export interface SegmentedOption<T extends string | number> {
@@ -25,16 +23,27 @@ export function Segmented<T extends string | number>({
   className?: string;
   ariaLabel?: string;
 }) {
-  const layoutId = useId();
+  const at = options.findIndex((o) => o.value === value);
   return (
     <div
       role="radiogroup"
       aria-label={ariaLabel}
       className={cn(
-        "flex w-full items-center gap-1 rounded-2xl border border-stroke bg-sunken p-1",
+        "relative flex w-full items-center gap-1 rounded-2xl border border-stroke bg-sunken p-1",
         className,
       )}
     >
+      {at >= 0 ? (
+        // The options are equal widths with a 4px gap, inside 4px of padding.
+        <span
+          aria-hidden="true"
+          className="absolute inset-y-1 left-1 rounded-xl border border-stroke bg-elev shadow-soft transition-transform duration-200 ease-out"
+          style={{
+            width: `calc((100% - ${4 * (options.length + 1)}px) / ${options.length})`,
+            transform: `translateX(calc(${at} * (100% + 4px)))`,
+          }}
+        />
+      ) : null}
       {options.map((opt) => {
         const active = opt.value === value;
         return (
@@ -45,22 +54,13 @@ export function Segmented<T extends string | number>({
             aria-checked={active}
             onClick={() => onChange(opt.value)}
             className={cn(
-              "relative flex flex-1 items-center justify-center gap-1.5 rounded-xl font-medium transition-colors",
+              "relative flex min-w-0 flex-1 items-center justify-center gap-1.5 rounded-xl font-medium transition-colors",
               size === "md" ? "min-h-[38px] px-2 text-[14px]" : "min-h-[32px] px-2 text-[13px]",
               active ? "text-ink" : "text-muted hover:text-ink",
             )}
           >
-            {active ? (
-              <motion.span
-                layoutId={`seg-${layoutId}`}
-                className="absolute inset-0 rounded-xl border border-stroke bg-elev shadow-soft"
-                transition={{ type: "spring", stiffness: 480, damping: 38 }}
-              />
-            ) : null}
-            <span className="relative flex items-center gap-1.5">
-              {opt.icon}
-              {opt.label}
-            </span>
+            {opt.icon}
+            {opt.label}
           </button>
         );
       })}

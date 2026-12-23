@@ -13,10 +13,11 @@ import {
   monthHeading,
 } from "@/lib/format";
 import { useDisplayTimeZone } from "@/hooks/useDisplayTimeZone";
+import { useNow } from "@/hooks/useNow";
 import { Page } from "@/components/shell/Page";
-import { PageHeader, EmptyState, SkeletonRows } from "@/components/ui/Misc";
+import { PageHeader, EmptyState, LoadFailed, SkeletonRows } from "@/components/ui/Misc";
 import { Button } from "@/components/ui/Button";
-import { IconPlus, IconRefresh } from "@/components/ui/icons";
+import { IconPlus } from "@/components/ui/icons";
 import { TaskEditor } from "@/components/tasks/TaskEditor";
 import { TaskGroup, TaskList } from "@/components/tasks/TaskList";
 import { QuickAddSheet } from "@/components/tasks/QuickAdd";
@@ -72,7 +73,7 @@ export default function UpcomingPage() {
     keys.tasks({ view: "anytime", excludeProjects: true }),
     fetcher,
   );
-  const { data: projectData } = useSWR<{ projects: Project[] }>(keys.projects(), fetcher);
+  const { data: projectData, mutate: mutateProjects } = useSWR<{ projects: Project[] }>(keys.projects(), fetcher);
 
   const [editing, setEditing] = useState<Task | null>(null);
   const [quickOpen, setQuickOpen] = useState(false);
@@ -83,11 +84,12 @@ export default function UpcomingPage() {
     () => (anytimeData?.tasks ?? []).filter((t) => !t.parentId && t.status !== "done"),
     [anytimeData],
   );
-  // All-day tasks are bucketed by their day in the display zone, which can
-  // arrive after the tasks do.
+  // The headings count from today, and all-day tasks sit under their day in the
+  // display zone, which can arrive after the tasks do.
+  const now = useNow();
   const displayZone = useDisplayTimeZone();
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  const buckets = useMemo(() => buildBuckets(upcoming), [upcoming, displayZone]);
+  const buckets = useMemo(() => buildBuckets(upcoming), [upcoming, now, displayZone]);
 
   const empty = !isLoading && buckets.length === 0 && anytime.length === 0;
   // A failed load is not an empty schedule.
@@ -103,21 +105,13 @@ export default function UpcomingPage() {
       {isLoading ? (
         <SkeletonRows rows={5} />
       ) : failed ? (
-        <EmptyState
-          emoji="📡"
-          title="Could not load what’s coming up"
-          message="Check your connection and try again."
-          action={
-            <Button
-              icon={<IconRefresh className="h-4 w-4" />}
-              onClick={() => {
-                void mutate();
-                void mutateAnytime();
-              }}
-            >
-              Try again
-            </Button>
-          }
+        <LoadFailed
+          what="what’s coming up"
+          onRetry={() => {
+            void mutate();
+            void mutateAnytime();
+            void mutateProjects();
+          }}
         />
       ) : empty ? (
         <EmptyState

@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS settings (
 CREATE TABLE IF NOT EXISTS sessions (
   token TEXT PRIMARY KEY,
   created_at TEXT NOT NULL,
-  last_seen_at TEXT NOT NULL,
+  last_seen_at TEXT NOT NULL, -- sign-in time; no longer updated
   user_agent TEXT DEFAULT '',
   role TEXT NOT NULL DEFAULT 'owner'
 );
@@ -34,6 +34,7 @@ CREATE TABLE IF NOT EXISTS tasks (
   space TEXT NOT NULL DEFAULT 'personal',
   created_by TEXT NOT NULL DEFAULT 'owner',
   assigned_to TEXT,
+  assigned_by TEXT,
   nudged_due_at TEXT,
   all_day INTEGER DEFAULT 0,
   project_id TEXT,
@@ -96,10 +97,16 @@ CREATE TABLE IF NOT EXISTS inbox_items (
   status TEXT NOT NULL DEFAULT 'new',
   suggestion TEXT,
   resolved_task_id TEXT,
+  settled_at TEXT,
   created_at TEXT NOT NULL
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_inbox_external
   ON inbox_items(external_id) WHERE external_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_inbox_status ON inbox_items(status, received_at);
+CREATE TABLE IF NOT EXISTS applied_ops (
+  id TEXT PRIMARY KEY,
+  at TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS briefings (
   date_local TEXT PRIMARY KEY,
   content TEXT NOT NULL,
@@ -172,6 +179,10 @@ function migrate(db: Database.Database): void {
   if (!taskCols.has("assigned_to")) {
     db.exec("ALTER TABLE tasks ADD COLUMN assigned_to TEXT");
   }
+  if (!taskCols.has("assigned_by")) {
+    // Who tagged it; null on older rows, where whoever added it is assumed.
+    db.exec("ALTER TABLE tasks ADD COLUMN assigned_by TEXT");
+  }
   if (!taskCols.has("nudged_due_at")) {
     // Which deadline this task was last nudged about, so moving the date is
     // what earns a second word rather than another day passing.
@@ -205,52 +216,54 @@ function migrate(db: Database.Database): void {
     // Older rows can't say, and count as the owner's.
     db.exec("ALTER TABLE completions ADD COLUMN completed_by TEXT NOT NULL DEFAULT 'owner'");
   }
-  // Data fixes, each behind a read-only probe so opening takes no write lock
-  // when there is nothing to do. They are checked on every open rather than
-  // marked done once, because a rollback to an older build can bring the old
-  // mistakes back.
-  // Older builds filed the subtasks of a joint task as personal, which left
-  // the partner unable to tick them.
-  const misfiled = db
-    .prepare("SELECT 1 FROM tasks c JOIN tasks p ON p.id = c.parent_id WHERE c.space <> p.space LIMIT 1")
-    .get();
-  if (misfiled) db.transaction(() => alignSubtaskSpaces(db))();
-  // An empty parent id hid a task from every list; it means no parent.
-  if (db.prepare("SELECT 1 FROM tasks WHERE parent_id = '' LIMIT 1").get()) {
-    db.exec("UPDATE tasks SET parent_id = NULL WHERE parent_id = ''");
+  const inboxCols = new Set(
+    (db.pragma("table_info(inbox_items)") as { name: string }[]).map((c) => c.name)
+  );
+  if (!inboxCols.has("settled_at")) {
+    // When it left the inbox; unknown for older rows.
+    db.exec("ALTER TABLE inbox_items ADD COLUMN settled_at TEXT");
   }
+  // Older builds could file tasks where no list shows them. Looked for on
+  // every open rather than marked done once, because a rollback to an older
+  // build can bring the mistakes back; the probe only reads, so an open with
+  // nothing to mend takes no write lock.
+  const misfiled = db
+    .prepare(
+      `SELECT 1 FROM tasks t LEFT JOIN tasks p ON p.id = t.parent_id
+       WHERE t.space <> p.space OR t.parent_id = '' OR (t.space = 'joint' AND t.project_id IS NOT NULL) LIMIT 1`
+    )
+    .get();
+  if (misfiled) db.transaction(() => mendTasks(db))();
   dropStoredKeys(db);
 }
 
 /**
- * Wipe API keys an older version saved in the app's settings. Keys come only
- * from Railway's variables now, so a stored copy is dead weight that would
- * otherwise ride along in every backup. Restores call it too, since an older
- * snapshot can carry one back in.
+ * Remove API keys an older version saved in the app's settings. Keys come only
+ * from Railway's variables now, and a stored copy would ride along in every
+ * backup. Restores call it too, since an older snapshot can carry one back in.
  */
 export function dropStoredKeys(db: Database.Database = getDb()): void {
-  const stored = db
-    .prepare(
-      `SELECT 1 FROM settings WHERE key = 'app' AND json_valid(value) AND (
-         COALESCE(json_extract(value, '$.ai.openaiKey'), '') <> '' OR
-         COALESCE(json_extract(value, '$.ai.anthropicKey'), '') <> '' OR
-         COALESCE(json_extract(value, '$.ai.customKey'), '') <> '')`,
-    )
-    .get();
-  if (!stored) return;
+  const holdingKeys = `key = 'app' AND json_valid(value) AND COALESCE(
+    json_type(value, '$.ai.openaiKey'), json_type(value, '$.ai.anthropicKey'), json_type(value, '$.ai.customKey')
+  ) IS NOT NULL`;
+  // Looked up first: this runs on every open, and an UPDATE that changes
+  // nothing still waits for whoever is writing.
+  if (!db.prepare(`SELECT 1 FROM settings WHERE ${holdingKeys}`).get()) return;
   db.exec(
-    `UPDATE settings SET value = json_set(value, '$.ai.openaiKey', '', '$.ai.anthropicKey', '', '$.ai.customKey', '')
-     WHERE key = 'app' AND json_valid(value)`,
+    `UPDATE settings SET value = json_remove(value, '$.ai.openaiKey', '$.ai.anthropicKey', '$.ai.customKey')
+     WHERE ${holdingKeys}`,
   );
 }
 
 /**
- * Put every subtask on its parent's list, dropping the hand-off from any that
- * land on the personal list (only the shared list has someone to hand it to).
- * Imports and restores call it too, since an older file can carry the old
- * mistake back in. Returns how many rows moved.
+ * Put right what older builds filed wrongly: an empty parent id, which hides a
+ * task from every list, means no parent; a subtask belongs on its parent's
+ * list, without a hand-off if that is the personal one; and shared tasks have
+ * no project. Imports and restores call it too, since an older file can carry
+ * the mistakes back in.
  */
-export function alignSubtaskSpaces(db: Database.Database = getDb()): number {
+export function mendTasks(db: Database.Database = getDb()): void {
+  db.exec("UPDATE tasks SET parent_id = NULL WHERE parent_id = ''");
   const parentSpace = "(SELECT p.space FROM tasks p WHERE p.id = tasks.parent_id)";
   const stmt = db.prepare(
     `UPDATE tasks SET space = ${parentSpace},
@@ -258,13 +271,8 @@ export function alignSubtaskSpaces(db: Database.Database = getDb()): number {
      WHERE parent_id IS NOT NULL AND space <> ${parentSpace}`
   );
   // One level per pass; deeper chains only exist in old or imported data.
-  let moved = 0;
-  for (let pass = 0; pass < 5; pass++) {
-    const changes = stmt.run().changes;
-    moved += changes;
-    if (changes === 0) break;
-  }
-  return moved;
+  for (let pass = 0; pass < 5 && stmt.run().changes > 0; pass++);
+  db.exec("UPDATE tasks SET project_id = NULL WHERE space = 'joint' AND project_id IS NOT NULL");
 }
 
 function open(): Database.Database {

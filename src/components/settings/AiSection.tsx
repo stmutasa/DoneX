@@ -1,7 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import useSWR from "swr";
+import { recallModel } from "@/lib/aiModels";
 import { ApiError, fetcher, keys, settingsApi, type SaveModelsResult } from "@/lib/api";
 import type { AIProviderKind, ModelInfo } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -11,8 +12,7 @@ import { FieldLabel, Input, Select } from "@/components/ui/Field";
 import { Segmented } from "@/components/ui/Segmented";
 import { IconCheck, IconRefresh, IconX } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/Toast";
-import { useConfirm } from "@/components/ui/Confirm";
-import { Divider, SettingsCard, maskPlaceholder, useSettingsPatch, type SectionProps } from "./common";
+import { Divider, SavedInput, SettingsCard, useSettingsPatch, type SectionProps } from "./common";
 
 /** One line of "we tried it and this happened". */
 function TestLine({ label, result }: { label: string; result: { ok: boolean; message: string } }) {
@@ -44,13 +44,16 @@ const PROVIDER_LABEL: Record<AIProviderKind, string> = {
 
 const PROVIDERS: AIProviderKind[] = ["openai", "anthropic", "gemini", "custom"];
 
-/** An example id for the free-text box, in the provider's own naming. */
+/** What an id looks like there, for the free-text box. */
 const MODEL_HINT: Record<AIProviderKind, string> = {
-  openai: "gpt-5-mini",
-  anthropic: "claude-sonnet-5-5",
-  gemini: "gemini-4-argon",
+  openai: "gpt-…",
+  anthropic: "claude-…",
+  gemini: "gemini-…",
   custom: "provider/model-id",
 };
+
+/** Auto, before there has been a list to pick from. */
+const NOT_PICKED_YET = "the newest one, picked at first use";
 
 function markFor(ai: SectionProps["settings"]["ai"], kind: AIProviderKind) {
   return kind === "openai"
@@ -62,66 +65,58 @@ function markFor(ai: SectionProps["settings"]["ai"], kind: AIProviderKind) {
         : ai.customKey;
 }
 
+/** Choices not saved yet. Whatever is missing here shows what is saved. */
+interface Picks {
+  provider?: AIProviderKind;
+  /** Per provider, so a look at another one loses nothing. */
+  models?: Partial<Record<AIProviderKind, string>>;
+  backup?: AIProviderKind | "";
+  backupModel?: string;
+}
+
 export function AiSection({ settings, mutate }: SectionProps) {
   const patch = useSettingsPatch(mutate);
   const toast = useToast();
-  const confirm = useConfirm();
   const ai = settings.ai;
-  const provider = ai.provider;
-  const fallbackKeySet = ai.fallbackProvider ? markFor(ai, ai.fallbackProvider).set : false;
-  const [baseUrl, setBaseUrl] = useState(ai.customBaseUrl);
-  const [customModel, setCustomModel] = useState(ai.customModel);
-  const [testing, setTesting] = useState(false);
-  const [result, setResult] = useState<{ ok: boolean; message: string } | null>(null);
 
+  // Nothing here writes until you press Save (Custom's own two boxes aside), so
+  // a half-made choice can't quietly become the thing your work runs on.
+  const [picks, setPicks] = useState<Picks>({});
+  const provider = picks.provider ?? ai.provider;
+  const switching = provider !== ai.provider;
   // Custom runs on its Model id when one is set (an older version could leave
   // it out of step with ai.model), so that is the model to show and to save.
-  const savedModel = provider === "custom" ? ai.customModel || ai.model : ai.model;
+  const inUse = ai.provider === "custom" ? ai.customModel || ai.model : ai.model;
+  const savedModel = switching ? recallModel(provider, ai) : inUse;
+  const model = picks.models?.[provider] ?? savedModel;
+  const backup = picks.backup ?? ai.fallbackProvider;
+  const backupModel = picks.backupModel ?? (backup === ai.fallbackProvider ? ai.fallbackModelPinned : "");
+  const dirty =
+    switching ||
+    model.trim() !== savedModel ||
+    backup !== ai.fallbackProvider ||
+    backupModel !== ai.fallbackModelPinned;
+  const pickModel = (id: string) =>
+    setPicks((p) => ({ ...p, models: { ...p.models, [provider]: id } }));
+
   // An unpinned custom backup also uses that id, not its host's newest.
   const customBackupModel = ai.customModel.trim();
 
-  // Draft choices, each re-seeded only when the saved setting it mirrors
-  // changes — so a blur-save of the custom fields can't quietly throw away an
-  // unsaved backup pick.
-  const [draftModel, setDraftModel] = useState(savedModel);
-  const [draftFallback, setDraftFallback] = useState<string>(ai.fallbackProvider);
-  const [draftFallbackModel, setDraftFallbackModel] = useState(ai.fallbackModelPinned);
+  const [testing, setTesting] = useState(false);
+  /** What the last test said, and of which choice. */
+  const [result, setResult] = useState<{ of: string; ok: boolean; message: string } | null>(null);
+  const choice = `${provider} ${model}`;
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState<SaveModelsResult | null>(null);
-  useEffect(() => {
-    setDraftModel(savedModel);
-  }, [savedModel, provider]);
-  useEffect(() => {
-    setDraftFallback(ai.fallbackProvider);
-    setDraftFallbackModel(ai.fallbackModelPinned);
-  }, [ai.fallbackProvider, ai.fallbackModelPinned]);
-  // An unsaved backup on the provider just made active can't stand in for
-  // it, so it gives way to what is saved. Any other unsaved pick is kept.
-  useEffect(() => {
-    if (draftFallback && draftFallback === provider) {
-      setDraftFallback(ai.fallbackProvider);
-      setDraftFallbackModel(ai.fallbackModelPinned);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [provider]);
-  // The custom provider's own fields follow a save too, rather than sitting
-  // there showing the old value.
-  useEffect(() => {
-    setCustomModel(ai.customModel);
-  }, [ai.customModel]);
-  useEffect(() => {
-    setBaseUrl(ai.customBaseUrl);
-  }, [ai.customBaseUrl]);
 
   // The backup provider's own catalogue, so its model can be picked by name.
   const { data: backupModelData, isLoading: backupModelsLoading } = useSWR<{ models: ModelInfo[] }>(
-    draftFallback ? keys.models(draftFallback as AIProviderKind) : null,
+    backup ? keys.models(backup) : null,
     fetcher,
     { revalidateOnFocus: false, shouldRetryOnError: false },
   );
   const backupModels = backupModelData?.models ?? [];
-  const backupPinMissing =
-    !!draftFallbackModel && !backupModels.some((m) => m.id === draftFallbackModel);
+  const backupPinMissing = !!backupModel && !backupModels.some((m) => m.id === backupModel);
 
   const {
     data: modelData,
@@ -137,74 +132,48 @@ export function AiSection({ settings, mutate }: SectionProps) {
   const modelsUnavailable = !!modelError;
 
   // A <select> whose value matches none of its options shows the first one
-  // instead — which here reads "Auto — newest available", so a saved model the
+  // instead — which here reads "Auto — pick the newest now", so a saved model the
   // provider no longer lists (or one that simply hasn't loaded yet) looked
   // exactly like the setting had been thrown away. Keep your pick in the list
   // whatever the provider says, and say so when the provider doesn't know it.
-  const chosenMissing = !!draftModel && !models.some((m) => m.id === draftModel);
+  const chosenMissing = !!model && !models.some((m) => m.id === model);
   const strayIsUnknown = chosenMissing && !modelsLoading && models.length > 0;
-
-  // Nothing here writes until you press Save, so a half-made choice can't
-  // quietly become the thing your work runs on.
-  const dirty =
-    draftModel !== savedModel ||
-    draftFallback !== ai.fallbackProvider ||
-    draftFallbackModel !== ai.fallbackModelPinned;
 
   const saveModels = async () => {
     setSaving(true);
     setSaved(null);
     try {
       const res = await settingsApi.saveModels({
-        model: draftModel,
-        fallbackProvider: draftFallback,
-        fallbackModelPinned: draftFallbackModel,
+        expectedProvider: ai.provider,
+        provider,
+        model,
+        fallbackProvider: backup,
+        fallbackModelPinned: backupModel,
       });
       setSaved(res);
-      // What the server kept, which may differ from what was sent (a backup
-      // on the active provider is turned off) even when nothing stored moved.
-      setDraftModel(res.saved.model);
-      setDraftFallback(res.saved.fallbackProvider);
-      setDraftFallbackModel(res.saved.fallbackAuto ? "" : res.saved.fallbackModel);
       await mutate();
+      // Anything picked while it was saving stays.
+      setPicks((now) => (now === picks ? {} : now));
       toast.success(res.primary?.ok === false ? "Saved — but it didn't answer" : "Saved");
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not save that");
+      void mutate();
     } finally {
       setSaving(false);
     }
   };
 
   const secretMark = markFor(ai, provider);
-  const keyField =
-    provider === "openai" ? "openaiKey" : provider === "anthropic" ? "anthropicKey" : "customKey";
   const envVar = secretMark.envVar ?? "";
-
-  /** Deletes only the older copy the app itself stored; Railway's is untouched. */
-  const deleteStoredCopy = async () => {
-    const sure = await confirm({
-      title: `Delete the ${PROVIDER_LABEL[provider]} key stored in the app?`,
-      message:
-        secretMark.source === "env"
-          ? `Railway's ${envVar} is the one in use, so nothing changes — this just removes the old copy.`
-          : `This copy is the one in use. Add ${envVar} in Railway first, or ${PROVIDER_LABEL[provider]} will stop working.`,
-      confirmLabel: "Delete copy",
-      destructive: true,
-    });
-    if (!sure) return;
-    await patch({ ai: { [keyField]: "__clear__" } }, "Stored copy deleted");
-  };
-
-  const keyHistory = (settings.aiKeyLog ?? []).filter((e) => e.provider === provider).slice(0, 3);
 
   const test = async () => {
     setTesting(true);
     setResult(null);
     try {
-      const res = await settingsApi.test(provider);
-      setResult(res);
+      setResult({ of: choice, ...(await settingsApi.test(provider, model)) });
     } catch (err) {
       setResult({
+        of: choice,
         ok: false,
         message: err instanceof ApiError ? err.message : "Could not reach the provider",
       });
@@ -216,21 +185,24 @@ export function AiSection({ settings, mutate }: SectionProps) {
   return (
     <SettingsCard
       id="ai"
-      title="AI model"
+      title="AI models"
       description="Keys stay on your server — the browser never sees them."
     >
       <Segmented
         ariaLabel="AI provider"
         value={provider}
-        onChange={(next) => {
-          setResult(null);
-          void patch({ ai: { provider: next } });
-        }}
+        onChange={(next) => setPicks((p) => ({ ...p, provider: next === ai.provider ? undefined : next }))}
         options={PROVIDERS.map((p) => ({
           value: p,
           label: PROVIDER_LABEL[p],
         }))}
       />
+      {switching ? (
+        <p className="text-[12.5px] leading-snug text-warn">
+          Not saved yet: {PROVIDER_LABEL[ai.provider]} keeps doing the work until you press Save and
+          test below.
+        </p>
+      ) : null}
 
       {/* Keys live in Railway's service variables now — the app only reports
           whether one is there, never takes one. */}
@@ -240,41 +212,27 @@ export function AiSection({ settings, mutate }: SectionProps) {
           <span
             className={cn(
               "text-[12px] font-medium",
-              secretMark.source === "env" ? "text-ok" : "text-danger",
+              secretMark.set ? "text-ok" : "text-danger",
             )}
           >
-            {secretMark.source === "env" ? "Set in Railway" : "Not set"}
+            {secretMark.set ? "Set in Railway" : "Not set"}
           </span>
         </div>
         <p className="mt-1 text-[12.5px] leading-relaxed text-muted">
-          {secretMark.source === "env" ? (
+          {secretMark.set ? (
             <>
               Read from <code className="font-mono text-[12px] text-ink">{envVar}</code> (ending{" "}
-              {secretMark.last4}). To change it, edit that variable in Railway.
+              {secretMark.last4}). To change it, edit that variable in Railway and press Deploy.
             </>
           ) : (
             <>
               In Railway, open your DoneX service → <span className="text-ink">Variables</span> → add{" "}
-              <code className="font-mono text-[12px] text-ink">{envVar}</code> with your key. Railway
-              redeploys on its own, and it shows up here.
+              <code className="font-mono text-[12px] text-ink">{envVar}</code> with your key, then
+              press <span className="text-ink">Deploy</span>. It shows up here once DoneX has restarted.
             </>
           )}
         </p>
-        {secretMark.storedCopy ? (
-          <div className="mt-2">
-            <Button size="sm" variant="ghost" onClick={() => void deleteStoredCopy()}>
-              Delete the copy stored in the app
-            </Button>
-          </div>
-        ) : null}
-        {keyHistory.length > 0 ? (
-          <p className="mt-1.5 text-[12px] leading-snug text-faint">
-            {keyHistory
-              .map((e) => `${e.action === "saved" ? "Saved" : "Removed"} ${relativeTime(e.at)}`)
-              .join(" · ")}
-          </p>
-        ) : null}
-        {!secretMark.set && ai.fallbackProvider && ai.fallbackProvider !== provider ? (
+        {!secretMark.set && !switching && ai.fallbackProvider ? (
           <p className="mt-1.5 text-[12px] leading-snug text-warn">
             No {PROVIDER_LABEL[provider]} key — your {PROVIDER_LABEL[ai.fallbackProvider]} backup is doing
             all the work until you add one.
@@ -284,28 +242,27 @@ export function AiSection({ settings, mutate }: SectionProps) {
 
       {provider === "custom" ? (
         <div className="space-y-3">
-          <Input
+          <SavedInput
             label="Base URL"
             placeholder="https://openrouter.ai/api/v1"
-            value={baseUrl}
-            onChange={(e) => setBaseUrl(e.target.value)}
-            onBlur={() => baseUrl !== ai.customBaseUrl && patch({ ai: { customBaseUrl: baseUrl } })}
+            value={ai.customBaseUrl}
+            onSave={(customBaseUrl) => patch({ ai: { customBaseUrl } })}
           />
-          <Input
+          <SavedInput
             label="Model id"
             placeholder="meta-llama/llama-3.1-70b-instruct"
-            value={customModel}
-            onChange={(e) => {
-              // This box and the model picker are one setting for Custom, so
-              // a Save pressed straight from here sends what was typed.
-              setCustomModel(e.target.value);
-              setDraftModel(e.target.value);
-            }}
+            value={ai.customModel}
+            // This box and the model picker are one setting for Custom, so
+            // a Save pressed straight from here sends what was typed.
+            onType={pickModel}
             // The server moves ai.model with it while custom is the provider.
-            // Sending model too could land it on another provider's pick if a
-            // provider switch is saved first.
-            onBlur={() => customModel !== ai.customModel && patch({ ai: { customModel } })}
+            onSave={(customModel) => patch({ ai: { customModel } })}
           />
+          {switching && ai.fallbackProvider === "custom" ? (
+            <p className="text-[12px] leading-snug text-warn">
+              Custom is your backup now. These two save as you leave them, and it uses them at once.
+            </p>
+          ) : null}
         </div>
       ) : null}
 
@@ -321,24 +278,24 @@ export function AiSection({ settings, mutate }: SectionProps) {
           <>
             <Input
               placeholder={MODEL_HINT[provider]}
-              value={draftModel}
-              onChange={(e) => setDraftModel(e.target.value)}
+              value={model}
+              onChange={(e) => pickModel(e.target.value)}
             />
             <p className="mt-1.5 text-[12px] text-faint">
-              Couldn’t list models — type the id yourself, or leave blank to auto-pick.
+              Couldn’t list models — type the id yourself, or leave it blank for the newest.
             </p>
           </>
         ) : (
           <>
             <Select
-              value={draftModel}
-              onChange={(e) => setDraftModel(e.target.value)}
+              value={model}
+              onChange={(e) => pickModel(e.target.value)}
               disabled={modelsLoading}
             >
-              <option value="">Auto — newest available</option>
+              <option value="">Auto — pick the newest now</option>
               {chosenMissing ? (
-                <option value={draftModel}>
-                  {draftModel}
+                <option value={model}>
+                  {model}
                   {strayIsUnknown ? " — not in this provider's list" : ""}
                 </option>
               ) : null}
@@ -348,10 +305,16 @@ export function AiSection({ settings, mutate }: SectionProps) {
                 </option>
               ))}
             </Select>
+            {!model && !modelsLoading ? (
+              <p className="mt-1.5 text-[12px] leading-snug text-faint">
+                Picks the newest model when you save, then stays on it. A later release never
+                switches you over by itself.
+              </p>
+            ) : null}
             {strayIsUnknown ? (
               <p className="mt-1.5 text-[12px] leading-snug text-warn">
                 {PROVIDER_LABEL[provider]} didn’t list{" "}
-                <span className="font-medium">{draftModel}</span>. It is still what DoneX
+                <span className="font-medium">{model}</span>. It is still what DoneX
                 asks for — pick another if it has been retired, since calls to a model the
                 provider won’t serve fall through to your backup model.
               </p>
@@ -364,7 +327,7 @@ export function AiSection({ settings, mutate }: SectionProps) {
         <Button size="sm" loading={testing} onClick={test}>
           Test connection
         </Button>
-        {result ? (
+        {result?.of === choice ? (
           <span
             className={cn(
               "inline-flex items-center gap-1.5 text-[13px]",
@@ -392,43 +355,47 @@ export function AiSection({ settings, mutate }: SectionProps) {
         </p>
         <div className="flex gap-2">
           <Select
-            value={draftFallback}
-            onChange={(e) => {
-              setDraftFallback(e.target.value);
-              // That model id belonged to the provider you just left.
-              setDraftFallbackModel("");
-            }}
+            value={backup}
+            // A pinned model belongs to its own provider and stays behind.
+            onChange={(e) =>
+              setPicks((p) => ({ ...p, backup: e.target.value as Picks["backup"], backupModel: undefined }))
+            }
           >
             <option value="">No backup</option>
             {PROVIDERS
-              // A standby on the active provider can't stand in for it, so it
-              // is not offered — but if one is somehow set, it is still shown
-              // rather than silently reading back as "No backup".
-              .filter((k) => k !== provider || k === draftFallback)
+              // A standby on the main provider can't stand in for it, so it is
+              // not offered. Making the backup the main one still shows it,
+              // rather than silently reading "No backup".
+              .filter((k) => k !== provider || k === backup)
               .map((k) => (
                 <option key={k} value={k}>
                   {PROVIDER_LABEL[k]}
-                  {k === provider ? " — same as the active one" : ""}
+                  {k === provider ? " — same as the main one" : ""}
                 </option>
               ))}
           </Select>
         </div>
 
-        {draftFallback ? (
+        {backup && backup === provider ? (
+          <p className="mt-2 text-[12px] leading-snug text-warn">
+            {PROVIDER_LABEL[backup]} can’t stand in for itself. Pick another backup, or saving leaves
+            you without one.
+          </p>
+        ) : backup ? (
           <div className="mt-2">
             <Select
-              value={draftFallbackModel}
-              onChange={(e) => setDraftFallbackModel(e.target.value)}
+              value={backupModel}
+              onChange={(e) => setPicks((p) => ({ ...p, backup, backupModel: e.target.value }))}
               disabled={backupModelsLoading}
             >
               <option value="">
-                {draftFallback === "custom" && customBackupModel
+                {backup === "custom" && customBackupModel
                   ? `Auto — the Custom model id (${customBackupModel})`
-                  : `Auto — newest ${PROVIDER_LABEL[draftFallback as AIProviderKind]} model`}
+                  : `Auto — newest ${PROVIDER_LABEL[backup]} model`}
               </option>
               {backupPinMissing ? (
-                <option value={draftFallbackModel}>
-                  {draftFallbackModel}
+                <option value={backupModel}>
+                  {backupModel}
                   {!backupModelsLoading && backupModels.length > 0
                     ? " — not in this provider's list"
                     : ""}
@@ -441,19 +408,19 @@ export function AiSection({ settings, mutate }: SectionProps) {
               ))}
             </Select>
             <p className="mt-1.5 text-[12px] leading-snug text-faint">
-              {draftFallbackModel
+              {backupModel
                 ? "Pinned — failover uses exactly this, and won't move you off it."
-                : draftFallback === "custom" && customBackupModel
+                : backup === "custom" && customBackupModel
                   ? "Uses the model id set for Custom."
                   : "Follows whatever is newest there, re-checked daily."}
             </p>
           </div>
         ) : null}
 
-        {ai.fallbackProvider && !fallbackKeySet ? (
+        {backup && backup !== provider && !markFor(ai, backup).set ? (
           <p className="mt-2 text-[12px] leading-snug text-warn">
-            The backup has no key — add {markFor(ai, ai.fallbackProvider).envVar} in Railway →
-            Variables, or it can’t run.
+            The backup has no key — add {markFor(ai, backup).envVar} in Railway → Variables, or it
+            can’t run.
           </p>
         ) : null}
 
@@ -478,7 +445,7 @@ export function AiSection({ settings, mutate }: SectionProps) {
           </div>
           <div className="mt-1 text-[13.5px] leading-relaxed text-ink">
             {PROVIDER_LABEL[ai.provider]} ·{" "}
-            <span className="font-medium">{savedModel || "newest available (auto)"}</span>
+            <span className="font-medium">{inUse || NOT_PICKED_YET}</span>
           </div>
           <div className="mt-0.5 text-[13px] leading-relaxed text-muted">
             {ai.fallbackProvider
@@ -496,7 +463,12 @@ export function AiSection({ settings, mutate }: SectionProps) {
         </div>
 
         <div className="mt-3 flex flex-wrap items-center gap-3">
-          <Button variant="primary" loading={saving} disabled={!dirty} onClick={() => void saveModels()}>
+          <Button
+            variant="primary"
+            loading={saving}
+            disabled={!dirty}
+            onClick={() => void saveModels()}
+          >
             {dirty ? "Save and test" : "Saved"}
           </Button>
           {dirty ? (
@@ -507,8 +479,8 @@ export function AiSection({ settings, mutate }: SectionProps) {
         {saved ? (
           <div className="mt-3 space-y-1.5 rounded-2xl border border-stroke px-3.5 py-3">
             <p className="text-[13.5px] font-medium text-ink">
-              Saved — {PROVIDER_LABEL[provider]} ·{" "}
-              {saved.saved.model || "newest available (auto)"}
+              Saved — {PROVIDER_LABEL[saved.saved.provider as AIProviderKind]} ·{" "}
+              {saved.saved.model || NOT_PICKED_YET}
               {saved.saved.fallbackProvider
                 ? `, backing up to ${PROVIDER_LABEL[saved.saved.fallbackProvider as AIProviderKind]}${
                     saved.saved.fallbackModel ? ` · ${saved.saved.fallbackModel}` : ""

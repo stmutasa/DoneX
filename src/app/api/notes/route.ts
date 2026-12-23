@@ -2,37 +2,23 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
 import { notesRepo } from "@/lib/db/repos";
-import { NOTE_COLORS } from "@/lib/types";
+import { noteFields } from "@/lib/schemas";
 
 export const dynamic = "force-dynamic";
 
-const checklistItemSchema = z.object({
-  id: z.string(),
-  text: z.string(),
-  done: z.boolean(),
-});
-
 const noteSchema = z.object({
-  title: z.string().optional(),
-  kind: z.enum(["note", "checklist"]).optional(),
-  content: z.string().optional(),
-  items: z.array(checklistItemSchema).optional(),
-  color: z.enum(NOTE_COLORS).nullable().optional(),
-  pinned: z.boolean().optional(),
-  archived: z.boolean().optional(),
+  /** The app names a new note itself. */
+  id: z.string().uuid().optional(),
+  ...noteFields,
 });
 
 export async function GET(req: NextRequest) {
   const gate = await requireOwner();
   if (gate) return gate;
 
-  const { searchParams } = new URL(req.url);
-  const q = searchParams.get("q");
   // ?archived=1 lists the archived notes instead, so they can be restored.
-  const archived = searchParams.get("archived") === "1";
-  return NextResponse.json({
-    notes: notesRepo.list({ ...(q ? { q } : {}), ...(archived ? { archived: true } : {}) }),
-  });
+  const archived = req.nextUrl.searchParams.get("archived") === "1";
+  return NextResponse.json({ notes: notesRepo.list({ archived }) });
 }
 
 export async function POST(req: NextRequest) {
@@ -44,5 +30,8 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid note" }, { status: 400 });
   }
 
-  return NextResponse.json({ note: notesRepo.create(parsed.data) });
+  // Saved again after a lost answer, it lands on the note the first try made.
+  const { id, ...fields } = parsed.data;
+  const note = (id && notesRepo.update(id, fields)) || notesRepo.create(fields, id);
+  return NextResponse.json({ note });
 }

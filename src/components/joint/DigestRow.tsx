@@ -19,7 +19,7 @@ interface Digest {
 
 /**
  * Your own morning digest, adjustable from the shared list itself — the
- * partner never sees Settings, so this is her only way to move it.
+ * partner never sees Settings, so this is their only way to move it.
  */
 export function DigestRow() {
   const toast = useToast();
@@ -47,8 +47,7 @@ export function DigestRow() {
     try {
       const res = await jointApi.testDigest();
       setPreview(res.digest || res.message);
-      if (res.digest) toast.success(res.message);
-      else toast.success(res.message);
+      toast[res.digest && !res.sent ? "error" : "success"](res.message);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not send that");
     } finally {

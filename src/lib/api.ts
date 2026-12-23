@@ -5,31 +5,23 @@
 import type {
   AISettings,
   Briefing,
-  CalendarEvent,
-  ChatMessageRecord,
   ChatStreamEvent,
   Conversation,
   GoogleSettings,
-  GoogleStatus,
   InboxItem,
-  InboxStatus,
-  LogbookDay,
   MaskedSettings,
-  ModelInfo,
   NearbyTask,
   PlaceResult,
   Note,
   NotificationSettings,
   Project,
   SessionRole,
-  StatsSummary,
   Task,
   TaskSpace,
   TaskDraft,
   TaskListFilter,
   TaskPatch,
   ToolActivity,
-  TriageFeedback,
   VoiceSettings,
   FeatureSettings,
   WeeklyReview,
@@ -38,12 +30,16 @@ import type {
 import {
   FROM_CACHE_HEADER,
   applyOutboxOverlay,
+  classifyRequest,
   enqueueFailedRequest,
   forgetSessionRole,
   noteAppZone,
   noteCachedSessionRole,
   noteSessionRole,
+  readQuick,
+  settleWrite,
 } from "@/lib/offline";
+import { OP_HEADER, newId } from "@/lib/utils";
 
 export class ApiError extends Error {
   status: number;
@@ -67,6 +63,9 @@ function query(params: Record<string, string | number | boolean | undefined | nu
 const REQUEST_TIMEOUT_MS = 20_000;
 /** For endpoints that do real work (Gmail scans, AI triage batches). */
 const SLOW_TIMEOUT_MS = 150_000;
+/** The model writes these while the page waits, and giving up early would have
+ *  "Try again" pay for the answer twice. */
+const WRITTEN_BY_AI = "/api/assistant/";
 
 /** Combine a caller signal (if any) with a hard timeout, so a stalled mobile
  *  connection can never leave a request — and the UI waiting on it — hanging
@@ -102,50 +101,63 @@ async function request<T>(url: string, init?: RequestInitEx): Promise<T> {
   const hasBody = init?.body !== undefined;
   const { timeoutMs, ...rest } = init ?? {};
   const method = (rest.method ?? "GET").toUpperCase();
-  const bodyStr = typeof rest.body === "string" ? rest.body : undefined;
+  let bodyStr = typeof rest.body === "string" ? rest.body : undefined;
+  const opId = classifyRequest(method, url) ? newId() : undefined;
 
-  const offline = typeof navigator !== "undefined" && navigator.onLine === false;
-  // Known-offline mutations don't wait for a doomed fetch — straight to the
-  // outbox (tasks) or a clear error (everything else).
-  if (offline && method !== "GET") {
-    const queued = enqueueFailedRequest(method, url, bodyStr);
+  /** The outbox takes task writes; anything else needs the connection now. */
+  const queueWrite = async (sent: boolean): Promise<T> => {
+    const read = url === "/api/tasks" ? await readQuick(bodyStr) : undefined;
+    const queued = enqueueFailedRequest(method, url, bodyStr, { sent, read, opId });
     if (queued !== null) return queued as T;
     throw new ApiError("You’re offline — this change needs a connection", 0);
+  };
+
+  if (method !== "GET") {
+    const settled = settleWrite(method, url, bodyStr);
+    url = settled.url;
+    if (settled.body !== bodyStr) rest.body = bodyStr = settled.body;
+    // Known-offline mutations don't wait for a doomed fetch — straight to the
+    // outbox (tasks) or a clear error (everything else). So does a change that
+    // has to wait behind queued ones.
+    const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+    if (offline || settled.wait) return queueWrite(false);
   }
 
   let res: Response;
+  let text: string;
   try {
     res = await fetch(url, {
       credentials: "same-origin",
       ...rest,
-      signal: withTimeout(rest.signal ?? undefined, timeoutMs ?? REQUEST_TIMEOUT_MS),
+      signal: withTimeout(
+        rest.signal ?? undefined,
+        timeoutMs ?? (url.startsWith(WRITTEN_BY_AI) ? SLOW_TIMEOUT_MS : REQUEST_TIMEOUT_MS),
+      ),
       headers: {
         ...(hasBody ? { "content-type": "application/json" } : {}),
+        ...(opId ? { [OP_HEADER]: opId } : {}),
         ...(rest.headers ?? {}),
       },
     });
+    text = await res.text();
   } catch (err) {
-    if (err instanceof DOMException && err.name === "TimeoutError") {
-      // Deliberately NOT queued: the server may have processed the request
-      // and a replay would duplicate it.
-      throw new ApiError("Request timed out — check your connection and try again", 0);
-    }
-    // fetch() itself failed — the network dropped mid-flight.
-    if (method !== "GET") {
-      const queued = enqueueFailedRequest(method, url, bodyStr);
-      if (queued !== null) return queued as T;
-      throw new ApiError("You’re offline — this change needs a connection", 0);
-    }
-    throw err;
+    // No answer. The server may have it all the same, and makes it only once
+    // however often the outbox sends it.
+    const timedOut = err instanceof DOMException && err.name === "TimeoutError";
+    if (method !== "GET" && (!timedOut || classifyRequest(method, url))) return queueWrite(true);
+    if (timedOut) throw new ApiError("Request timed out — check your connection and try again", 0);
+    // Not an ApiError: those are the server's own answers.
+    throw rest.signal?.aborted ? err : new Error("No connection. Try again in a moment.", { cause: err });
   }
+
+  // The host answers for the app while a new version starts: the write waits.
+  if (res.status >= 502 && res.status <= 504 && classifyRequest(method, url)) return queueWrite(true);
 
   if (!res.ok) {
     let message = `Something went wrong (${res.status})`;
     try {
-      const data: unknown = await res.json();
-      if (data && typeof data === "object" && typeof (data as { error?: unknown }).error === "string") {
-        message = (data as { error: string }).error;
-      }
+      const { error } = JSON.parse(text) as { error?: unknown };
+      if (typeof error === "string") message = error;
     } catch {
       /* non-JSON error body */
     }
@@ -157,8 +169,6 @@ async function request<T>(url: string, init?: RequestInitEx): Promise<T> {
     throw new ApiError(message, res.status);
   }
 
-  if (res.status === 204) return undefined as T;
-  const text = await res.text();
   if (!text) return undefined as T;
   const data = JSON.parse(text) as T;
   if (method === "GET" && url === ME_URL) void noteSessionFrom(data, !res.headers.get(FROM_CACHE_HEADER));
@@ -185,20 +195,23 @@ export const keys = {
       space: filter.space,
     })}`,
   tags: () => "/api/tags",
-  projects: () => "/api/projects",
-  notes: (q?: string) => `/api/notes${query({ q })}`,
-  inbox: (status: InboxStatus | "all" | "new" = "new") => `/api/inbox${query({ status })}`,
+  /** Archived ones included, on every screen: one copy serves them all, offline too. */
+  projects: () => "/api/projects?includeArchived=1",
+  notes: (archived = false) => `/api/notes${query({ archived })}`,
+  logbook: (days: number) => `/api/logbook${query({ days })}`,
+  inbox: () => "/api/inbox",
   conversations: () => "/api/chat/conversations",
   history: (conversationId?: string | null) =>
     `/api/chat/history${query({ conversationId: conversationId ?? undefined })}`,
-  briefing: (refresh?: boolean) => `/api/assistant/briefing${query({ refresh })}`,
+  // `offset` is awayOffset's: taken as given, so the sign-in page needs no date code.
+  briefing: (offset?: number, refresh?: boolean) => `/api/assistant/briefing${query({ refresh, offset })}`,
   review: (refresh?: boolean) => `/api/assistant/review${query({ refresh })}`,
   stats: () => "/api/stats",
   settings: () => "/api/settings",
   me: () => ME_URL,
   models: (provider: AISettings["provider"]) => `/api/settings/models${query({ provider })}`,
   googleStatus: () => "/api/google/status",
-  calendarToday: () => "/api/calendar/today",
+  calendarToday: (offset?: number) => `/api/calendar/today${query({ offset })}`,
   vapid: () => "/api/push/vapid",
 } as const;
 
@@ -226,19 +239,6 @@ export const authApi = {
       await noteSessionFrom(res, true);
       return res;
     }),
-  me: () =>
-    request<{
-      role: "owner" | "partner";
-      jointEnabled: boolean;
-      ownerName: string;
-      partnerName: string;
-      ownerColor: string;
-      partnerColor: string;
-      /** settings.tz: all-day dates are midnight here */
-      tz?: string;
-      pinCollision?: boolean;
-      features?: FeatureSettings;
-    }>(ME_URL),
   logout: () =>
     request<{ ok: true }>("/api/auth/logout", { method: "POST" }).then((res) => {
       forgetSessionRole();
@@ -262,15 +262,20 @@ export type TaskCreateInput =
   | TaskDraft
   | {
       quick: string;
+      /** the zone a time in `quick` is on; home's when left out */
+      tz?: string;
       projectId?: string | null;
       space?: TaskSpace;
       assignedTo?: SessionRole | null;
     };
 
 export const tasksApi = {
-  list: (filter: TaskListFilter = {}) => request<{ tasks: Task[] }>(keys.tasks(filter)),
   create: (input: TaskCreateInput) =>
-    request<{ task: Task }>("/api/tasks", { method: "POST", body: JSON.stringify(input) }),
+    request<{ task: Task }>("/api/tasks", {
+      method: "POST",
+      // Named here, so that sending it again can't add it twice.
+      body: JSON.stringify({ id: newId(), ...input }),
+    }),
   update: (id: string, patch: TaskPatch) =>
     request<{ task: Task }>(`/api/tasks/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
   remove: (id: string) => request<{ ok: true }>(`/api/tasks/${id}`, { method: "DELETE" }),
@@ -281,15 +286,11 @@ export const tasksApi = {
       method: "POST",
       body: JSON.stringify(expectedDueAt !== undefined ? { done, expectedDueAt } : { done }),
     }),
-  reorder: (ids: string[]) =>
-    request<{ ok: true }>("/api/tasks/reorder", { method: "POST", body: JSON.stringify({ ids }) }),
-  tags: () => request<{ tags: string[] }>(keys.tags()),
 };
 
 // ── Projects ──────────────────────────────────────────────────────────────
 
 export const projectsApi = {
-  list: () => request<{ projects: Project[] }>(keys.projects()),
   create: (input: { name: string; color?: string; icon?: string }) =>
     request<{ project: Project }>("/api/projects", {
       method: "POST",
@@ -312,11 +313,13 @@ export const projectsApi = {
 // ── Notes ─────────────────────────────────────────────────────────────────
 
 export const notesApi = {
-  list: (q?: string) => request<{ notes: Note[] }>(keys.notes(q)),
   create: (input: Partial<Note>) =>
     request<{ note: Note }>("/api/notes", { method: "POST", body: JSON.stringify(input) }),
   update: (id: string, patch: Partial<Note>) =>
     request<{ note: Note }>(`/api/notes/${id}`, { method: "PATCH", body: JSON.stringify(patch) }),
+  /** One item only, so ticks made in a row can't undo each other. */
+  tick: (id: string, item: { id: string; done: boolean }) =>
+    request<{ note: Note }>(`/api/notes/${id}`, { method: "PATCH", body: JSON.stringify({ tick: item }) }),
   remove: (id: string) => request<{ ok: true }>(`/api/notes/${id}`, { method: "DELETE" }),
 };
 
@@ -331,8 +334,6 @@ export interface InboxResolvePayload {
 }
 
 export const inboxApi = {
-  list: (status: "new" | "all" = "new") =>
-    request<{ items: InboxItem[]; newCount: number }>(keys.inbox(status)),
   capture: (content: string) =>
     request<{ item: InboxItem }>("/api/inbox", {
       method: "POST",
@@ -348,7 +349,6 @@ export const inboxApi = {
       method: "POST",
       body: JSON.stringify(reason ? { reason } : {}),
     }),
-  lessons: () => request<{ lessons: TriageFeedback[] }>("/api/inbox/feedback"),
   removeLesson: (id: string) =>
     request<{ ok: true }>("/api/inbox/feedback", {
       method: "DELETE",
@@ -356,7 +356,8 @@ export const inboxApi = {
     }),
   triage: (id?: string) =>
     request<{
-      items: InboxItem[];
+      /** the item, when only one was asked for */
+      items?: InboxItem[];
       kept?: number;
       dismissed?: number;
       updated?: number;
@@ -375,16 +376,12 @@ export const inboxApi = {
 // ── Assistant ─────────────────────────────────────────────────────────────
 
 export const assistantApi = {
-  briefing: (refresh = false) => request<{ briefing: Briefing }>(keys.briefing(refresh)),
+  briefing: (offset?: number, refresh = false) =>
+    request<{ briefing: Briefing }>(keys.briefing(offset, refresh)),
   review: (refresh = false) => request<{ review: WeeklyReview }>(keys.review(refresh)),
 };
 
 export const chatApi = {
-  history: (conversationId?: string | null) =>
-    request<{ conversation: Conversation | null; messages: ChatMessageRecord[] }>(
-      keys.history(conversationId),
-    ),
-  conversations: () => request<{ conversations: Conversation[] }>(keys.conversations()),
   newConversation: () =>
     request<{ conversation: Conversation }>("/api/chat/conversations", { method: "POST" }),
   /** The Stop button: end a turn early (closing the stream alone never does). */
@@ -533,7 +530,6 @@ export async function postChatStream(
 
 export type SettingsPatch = {
   tz?: string;
-  theme?: MaskedSettings["theme"];
   ai?: Partial<AISettings>;
   voice?: Partial<VoiceSettings>;
   features?: Partial<FeatureSettings>;
@@ -625,19 +621,28 @@ export const jointApi = {
 export const tripsApi = {
   /** `start` names the exact trip the card shows; without it the server picks the same way. */
   packing: (start?: string) =>
-    request<{ ok: true; noteId: string; added: number }>("/api/trips/packing", {
+    request<{ ok: true; noteId: string; added: number; again?: boolean }>("/api/trips/packing", {
       method: "POST",
       body: JSON.stringify(start ? { start } : {}),
       timeoutMs: 60_000,
     }),
 };
 
+interface SavedBackup {
+  ok: true;
+  snapshot: { name: string; createdAt: string; bytes: number; counts: Record<string, number> };
+}
+
 export const backupsApi = {
-  create: () =>
-    request<{ ok: true; snapshot: { name: string; bytes: number; counts: Record<string, number> } }>(
-      "/api/backups",
-      { method: "POST", body: JSON.stringify({ kind: "manual" }), timeoutMs: 120_000 },
-    ),
+  create: () => request<SavedBackup>("/api/backups", { method: "POST", timeoutMs: 120_000 }),
+  /** Put a downloaded backup back on the list. */
+  add: (file: Blob) =>
+    request<SavedBackup>("/api/backups", {
+      method: "POST",
+      body: file,
+      headers: { "content-type": "application/octet-stream" },
+      timeoutMs: 120_000,
+    }),
   restore: (name: string, includeSettings: boolean) =>
     request<{ ok: true; restored: Record<string, number>; safetyCopy: string }>("/api/backups", {
       method: "PUT",
@@ -653,23 +658,20 @@ export const usageApi = {
   clear: () => request<{ ok: true }>("/api/usage", { method: "DELETE" }),
 };
 
-export const statsApi = {
-  get: () => request<StatsSummary>(keys.stats()),
-};
-
 export const settingsApi = {
-  get: () => request<MaskedSettings>(keys.settings()),
   patch: (patch: SettingsPatch) =>
     request<MaskedSettings>("/api/settings", { method: "PATCH", body: JSON.stringify(patch) }),
-  models: (provider: AISettings["provider"]) =>
-    request<{ models: ModelInfo[] }>(keys.models(provider)),
-  test: (provider: AISettings["provider"]) =>
+  test: (provider: AISettings["provider"], model: string) =>
     request<{ ok: boolean; message: string }>("/api/settings/test", {
       method: "POST",
-      body: JSON.stringify({ provider }),
+      body: JSON.stringify({ provider, model }),
     }),
   /** Save the model choices, try them, and report what is now in force. */
   saveModels: (body: {
+    /** the main provider the choices were made next to */
+    expectedProvider?: AISettings["provider"];
+    /** the one to use, which `model` belongs to */
+    provider?: AISettings["provider"];
     model?: string;
     fallbackProvider?: string;
     fallbackModelPinned?: string;
@@ -708,20 +710,15 @@ export const pushApi = {
   test: () => request<{ ok: true; sent: number }>("/api/push/test", { method: "POST" }),
 };
 
-// ── Google / calendar ─────────────────────────────────────────────────────
+// ── Google ────────────────────────────────────────────────────────────────
 
 export const googleApi = {
-  status: () => request<GoogleStatus>(keys.googleStatus()),
   disconnect: () => request<{ ok: true }>("/api/google/disconnect", { method: "POST" }),
   scan: () =>
     request<{ created: number }>("/api/google/scan", {
       method: "POST",
       timeoutMs: SLOW_TIMEOUT_MS,
     }),
-};
-
-export const calendarApi = {
-  today: () => request<{ events: CalendarEvent[]; connected: boolean }>(keys.calendarToday()),
 };
 
 // ── Places / nearby / location / logbook ──────────────────────────────────
@@ -746,7 +743,6 @@ export const nearbyApi = {
 };
 
 export const logbookApi = {
-  list: (days = 30) => request<{ days: LogbookDay[] }>(`/api/logbook${query({ days })}`),
   remove: (id: string) =>
     request<{ removed: boolean; task: Task | null; reopened: boolean }>(
       `/api/logbook?id=${encodeURIComponent(id)}`,

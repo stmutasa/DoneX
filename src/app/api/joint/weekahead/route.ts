@@ -4,13 +4,13 @@
  *
  * Like the morning digest, both roles reach this and each can only see and
  * move their own setting — the partner never gets into Settings, so this is
- * her only way to change hers.
+ * their only way to change theirs.
  */
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession, sessionRole } from "@/lib/auth";
 import { settingsRepo } from "@/lib/db/repos";
-import { sendPushToAll } from "@/lib/push";
+import { sendPushToAll, sentMessage } from "@/lib/push";
 import { localDateKey } from "@/lib/utils";
 import { normalizeWeekTime } from "@/lib/weekAhead";
 import { buildWeekAhead, readLastWeekAhead } from "@/lib/weekAheadStore";
@@ -77,13 +77,15 @@ export async function POST() {
   const role = (await sessionRole()) ?? "owner";
 
   const settings = settingsRepo.getApp();
-  const { text } = await buildWeekAhead(role, localDateKey(new Date(), settings.tz));
+  const { text, missing } = await buildWeekAhead(role, localDateKey(new Date(), settings.tz));
   if (!text) {
     return NextResponse.json({
       ok: true,
       sent: 0,
       text: "",
-      message: "Nothing on the shared list or the calendar for next week, so there was nothing to send.",
+      message: missing
+        ? `Nothing on the shared list for next week, so there was nothing to send. ${missing}`
+        : "Nothing on the shared list or the calendar for next week, so there was nothing to send.",
     });
   }
 
@@ -95,6 +97,6 @@ export async function POST() {
     ok: true,
     sent,
     text,
-    message: sent > 0 ? "Sent to your phone." : "Built it, but no device is signed up for alerts yet.",
+    message: sentMessage(sent, role),
   });
 }

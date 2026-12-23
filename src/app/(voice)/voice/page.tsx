@@ -3,15 +3,16 @@
 import { useEffect, useMemo, useState } from "react";
 import { useRouter } from "next/navigation";
 import useSWR from "swr";
-import { AnimatePresence, motion } from "framer-motion";
 import { fetcher, keys, locationApi, settingsApi } from "@/lib/api";
-import type { FeatureSettings, MaskedSettings } from "@/lib/types";
+import type { MaskedSettings } from "@/lib/types";
+import { useMe } from "@/hooks/useMe";
 import { cn } from "@/lib/utils";
 import { useVoiceConversation } from "@/hooks/useVoiceConversation";
 import { useWakeLock } from "@/hooks/useWakeLock";
 import { useToast } from "@/components/ui/Toast";
 import { Button, IconButton } from "@/components/ui/Button";
 import { Switch } from "@/components/ui/Field";
+import { Presence } from "@/components/ui/Presence";
 import { IconKeyboard, IconSend, IconX } from "@/components/ui/icons";
 import { VoiceOrb } from "@/components/voice/VoiceOrb";
 
@@ -35,7 +36,7 @@ export default function VoicePage() {
 
   // This page sits outside the app shell, so it has to see itself out when
   // Walk mode is switched off — the shell's guard never runs here.
-  const { data: me } = useSWR<{ features?: FeatureSettings }>(keys.me(), fetcher);
+  const me = useMe();
   const walkModeOff = me?.features ? !me.features.walkMode : false;
   useEffect(() => {
     if (walkModeOff) router.replace("/today");
@@ -183,30 +184,23 @@ export default function VoicePage() {
             </div>
           ) : null}
 
-          <AnimatePresence mode="wait">
-            {voice.lastReply ? (
-              <motion.p
-                key="reply"
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-                className="max-h-[34dvh] overflow-y-auto text-center text-[17px] leading-relaxed text-ink"
-              >
-                {voice.lastReply}
-              </motion.p>
-            ) : !voice.turns.length ? (
-              <motion.p
-                key="hint"
-                initial={{ opacity: 0 }}
-                animate={{ opacity: 1 }}
-                className="text-center text-[15px] leading-relaxed text-muted"
-              >
-                Pop in your headphones and start walking.
-                <br />
-                Ask about your day, add tasks, think out loud.
-              </motion.p>
-            ) : null}
-          </AnimatePresence>
+          {voice.lastReply ? (
+            <p
+              key="reply"
+              className="max-h-[34dvh] animate-slide-up overflow-y-auto text-center text-[17px] leading-relaxed text-ink"
+            >
+              {voice.lastReply}
+            </p>
+          ) : !voice.turns.length ? (
+            <p
+              key="hint"
+              className="animate-fade-in text-center text-[15px] leading-relaxed text-muted"
+            >
+              Pop in your headphones and start walking.
+              <br />
+              Ask about your day, add tasks, think out loud.
+            </p>
+          ) : null}
         </div>
 
         {!voice.supported ? (
@@ -248,14 +242,9 @@ export default function VoicePage() {
       </main>
 
       <footer className="relative z-10 shrink-0 px-5 pb-safe">
-        <AnimatePresence>
+        <Presence>
           {showText ? (
-            <motion.div
-              initial={{ opacity: 0, y: 8 }}
-              animate={{ opacity: 1, y: 0 }}
-              exit={{ opacity: 0, y: 8 }}
-              className="mb-3 flex items-end gap-2"
-            >
+            <div className="mb-3 flex items-end gap-2">
               <input
                 value={textDraft}
                 autoFocus
@@ -274,9 +263,9 @@ export default function VoicePage() {
               >
                 <IconSend className="h-[18px] w-[18px]" />
               </button>
-            </motion.div>
+            </div>
           ) : null}
-        </AnimatePresence>
+        </Presence>
 
         <div className="flex items-center justify-between gap-3 pb-4">
           <label className="flex items-center gap-2.5 rounded-full border border-stroke bg-elev px-3 py-2 text-[13px] text-muted">

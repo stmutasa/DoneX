@@ -7,6 +7,7 @@
  * "local" is the runtime's own zone, which is the viewer's in a browser.
  */
 import type { CalendarEvent } from "@/lib/types";
+import { allDayKey } from "@/lib/format";
 import { addDaysToDateKey } from "@/lib/utils";
 
 const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/;
@@ -26,6 +27,20 @@ export function dayKeyOf(iso: string): string {
   return DATE_ONLY.test(iso) ? iso : keyOf(new Date(iso));
 }
 
+/**
+ * The events of one day, out of those in its 24 hours. In another zone those
+ * hours overlap the neighbouring day at home, but an all-day event belongs to
+ * its own calendar date (start inclusive, end exclusive), like an all-day task.
+ */
+export function eventsOnDate(events: CalendarEvent[], dateLocal: string): CalendarEvent[] {
+  return events.filter((e) => {
+    if (!e.allDay) return true;
+    const start = e.start.slice(0, 10);
+    const end = e.end.slice(0, 10) > start ? e.end.slice(0, 10) : addDaysToDateKey(start, 1);
+    return start <= dateLocal && dateLocal < end;
+  });
+}
+
 /** The first and last local days an event covers. All-day ends are
  *  exclusive dates; a timed event that ends at midnight stops the day before. */
 export function spanOf(e: CalendarEvent): { first: string; last: string } {
@@ -41,11 +56,6 @@ export function spanOf(e: CalendarEvent): { first: string; last: string } {
   return { first, last: last < first ? first : last };
 }
 
-export function covers(e: CalendarEvent, key: string): boolean {
-  const { first, last } = spanOf(e);
-  return first <= key && key <= last;
-}
-
 /** When something starts, for ordering: an all-day date counts from local midnight. */
 function startMsOf(e: CalendarEvent): number {
   return DATE_ONLY.test(e.start) ? dateOf(e.start).getTime() : Date.parse(e.start);
@@ -53,7 +63,7 @@ function startMsOf(e: CalendarEvent): number {
 
 /** All-day first, then by start time — instants, never strings, since feeds
  *  write their offsets differently. */
-export function byStart(a: CalendarEvent, b: CalendarEvent): number {
+function byStart(a: CalendarEvent, b: CalendarEvent): number {
   return Number(b.allDay) - Number(a.allDay) || startMsOf(a) - startMsOf(b);
 }
 
@@ -123,4 +133,27 @@ export function layoutLanes(segments: Segment[]): Map<string, { lane: number; la
   }
   flush();
   return result;
+}
+
+export interface DayItems<E, T> {
+  events: E[];
+  tasks: T[];
+}
+
+/** What each of these days holds, in order: an event under every day it
+ *  covers (all-day first), a task under the day it is due. An all-day task
+ *  names a day in the account's zone, wherever you are. */
+export function itemsByDay<
+  E extends CalendarEvent,
+  T extends { dueAt: string | null; allDay: boolean },
+>(days: string[], events: E[], tasks: T[]): Map<string, DayItems<E, T>> {
+  const byDay = new Map<string, DayItems<E, T>>(days.map((key) => [key, { events: [], tasks: [] }]));
+  for (const e of [...events].sort(byStart)) {
+    const { first, last } = spanOf(e);
+    for (const key of days) if (first <= key && key <= last) byDay.get(key)?.events.push(e);
+  }
+  for (const t of tasks) {
+    if (t.dueAt) byDay.get(t.allDay ? allDayKey(t.dueAt) : dayKeyOf(t.dueAt))?.tasks.push(t);
+  }
+  return byDay;
 }

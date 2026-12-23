@@ -4,7 +4,7 @@
  * A model id only means something to the provider it came from, so these keep
  * each provider's choice with that provider, and keep the backup from quietly
  * pointing at the very provider it is supposed to stand in for. Pure, so the
- * settings route and the save-and-test route can't drift apart.
+ * settings route, the save-and-test route and the screen can't drift apart.
  */
 import type { AIProviderKind, AISettings } from "@/lib/types";
 
@@ -19,7 +19,10 @@ export function rememberModel(provider: AIProviderKind, model: string): AiPatch 
 }
 
 /** What that provider was last set to — "" means auto-pick its newest. */
-export function recallModel(provider: AIProviderKind, ai: AISettings): string {
+export function recallModel(
+  provider: AIProviderKind,
+  ai: Pick<AISettings, "openaiModel" | "anthropicModel" | "geminiModel" | "customModel">,
+): string {
   if (provider === "openai") return ai.openaiModel;
   if (provider === "anthropic") return ai.anthropicModel;
   if (provider === "gemini") return ai.geminiModel ?? "";

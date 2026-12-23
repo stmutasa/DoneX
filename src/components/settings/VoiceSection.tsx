@@ -7,7 +7,7 @@ import { IconButton } from "@/components/ui/Button";
 import { IconVolume } from "@/components/ui/icons";
 import { SettingsCard, useSettingsPatch, type SectionProps } from "./common";
 
-const SAMPLE = "Good morning. You have three things on today — want me to plan them out?";
+const SAMPLE = "Good morning. You have three things on today. The first is the dentist, at nine.";
 
 export function VoiceSection({ settings, mutate }: SectionProps) {
   const patch = useSettingsPatch(mutate);

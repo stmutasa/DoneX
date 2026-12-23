@@ -22,7 +22,7 @@ const PRECACHE = [
 // personal: it goes on sign-out, and as soon as the server says the session
 // is gone (see networkFirst).
 const CACHEABLE_API = new RegExp(
-  "^/api/(tasks|tags|projects|notes|inbox$|inbox\\?|stats|logbook|nearby|calendar/today|assistant/(plan|briefing|review)|settings$|google/status|auth/me$)",
+  "^/api/(tasks|tags|projects|notes|inbox$|inbox\\?|stats|logbook|nearby|calendar/today|trips$|assistant/(briefing|review)|settings$|google/status|auth/me$)",
 );
 // Set on an API answer served from DATA_CACHE, so the page can tell a stale
 // copy from a live one (src/lib/offline.ts reads it).
@@ -99,26 +99,71 @@ self.addEventListener("activate", (event) => {
 });
 
 // Hashed chunks accumulate across deploys (they must survive them so cached
-// pages can hydrate offline); when the pile gets tall, start fresh — it
-// refills from the network on the next online visit.
+// pages can hydrate offline). When the pile gets tall the oldest go, except
+// what the kept pages run on: a file that every build shares is an old one.
 async function pruneStatic() {
   try {
     const cache = await caches.open(DATA_CACHE);
     const entries = await cache.keys();
-    const statics = entries.filter((r) => new URL(r.url).pathname.startsWith("/_next/static"));
-    if (statics.length > 400) {
-      await Promise.all(statics.map((r) => cache.delete(r)));
-    }
+    const chunks = entries.filter((r) => new URL(r.url).pathname.startsWith("/_next/static"));
+    if (chunks.length <= 400) return;
+    const pages = entries.filter((r) => !/^\/(_next|icons|api)\//.test(new URL(r.url).pathname));
+    const html = (await Promise.all(pages.map(async (r) => (await caches.match(r)).text()))).join();
+    const inUse = (r) => html.includes(new URL(r.url).pathname.replace("/_next/", ""));
+    await Promise.all(chunks.slice(0, -200).filter((r) => !inUse(r)).map((r) => cache.delete(r)));
   } catch (err) {
     /* pruning is best-effort */
   }
 }
 
+// A weak signal can accept a request and never answer it. After this long the
+// copy kept from last time beats a blank screen; a late answer still lands in
+// the cache.
+const PAGE_WAIT_MS = 4000;
+const READ_WAIT_MS = 6000;
+// Database-only reads. The rest (calendars, trips) can rightly take longer.
+const QUICK_READ = /^\/api\/(tasks|tags|projects|notes|inbox|stats|settings$|auth\/me$)/;
+
+// The host answers for the app while it restarts (every deploy): as good as
+// no network at all.
+const isAway = (response) => response.status >= 502 && response.status <= 504;
+/** The app's own errors come with an { error } to show. */
+const isOurs = async (response) =>
+  typeof (await response.clone().json().catch(() => null))?.error === "string";
+
+function orKeptCopy(network, ms, keptCopy) {
+  return new Promise((resolve) => {
+    const timer = setTimeout(() => keptCopy().then((c) => c && resolve(c), () => undefined), ms);
+    network.then((response) => {
+      clearTimeout(timer);
+      resolve(response);
+    });
+  });
+}
+
+/** A page was given its kept copy and the real answer came later: if that
+ *  says something else, have the page ask again (Providers.tsx listens). */
+async function tellIfNewer(request, kept, late) {
+  try {
+    if (late.status !== 200 || (await late.clone().text()) === (await kept.text())) return;
+    const { pathname, search } = new URL(request.url);
+    for (const page of await self.clients.matchAll({ type: "window" })) {
+      page.postMessage({ newer: pathname + search });
+    }
+  } catch (err) {
+    /* the next refocus refreshes it anyway */
+  }
+}
+
 /** Network first; successes refresh DATA_CACHE, failures fall back to it. */
-function networkFirst(request, fallbackUrl) {
+function networkFirst(request) {
   const epoch = dataEpoch;
   return fetch(request)
-    .then((response) => {
+    .then(async (response) => {
+      if (isAway(response) && !(await isOurs(response))) {
+        const cached = await caches.match(request);
+        if (cached) return markFromCache(cached);
+      }
       if (response && response.status === 200) {
         putData(request, response.clone(), epoch);
       } else if (response && response.status === 401) {
@@ -135,15 +180,29 @@ function networkFirst(request, fallbackUrl) {
       return response;
     })
     .catch(async () => {
-      const cached = await caches.match(request, { ignoreSearch: false });
-      if (cached) return markFromCache(cached);
-      if (fallbackUrl) {
-        const fallback = await caches.match(fallbackUrl);
-        if (fallback) return fallback;
-      }
-      return Response.error();
+      const cached = await caches.match(request);
+      return cached ? markFromCache(cached) : Response.error();
     });
 }
+
+// Signed out, there is nothing here to open offline.
+const isDoor = (pathname) => pathname === "/login" || pathname === "/setup";
+
+const PAGE_KEEPS_MS = 24 * 60 * 60 * 1000;
+/** Keep a page's HTML, about once a day; never the PIN pad or a redirect to it. */
+async function keepPage(pathname) {
+  if (isDoor(pathname)) return;
+  const epoch = dataEpoch;
+  const held = await caches.match(pathname);
+  if (held && Date.now() - Date.parse(held.headers.get("date")) < PAGE_KEEPS_MS) return;
+  const response = await fetch(pathname, { credentials: "same-origin" }).catch(() => null);
+  if (response && response.status === 200 && !response.redirected) putData(pathname, response, epoch);
+}
+
+/** The copy kept of a page. Earlier versions kept each address of it
+ *  (/today?quick=1) on its own: one of those will do when there is no other. */
+const keptPage = async (url) =>
+  (await caches.match(url.pathname)) || caches.match(url.href, { ignoreSearch: true });
 
 self.addEventListener("fetch", (event) => {
   const request = event.request;
@@ -154,9 +213,31 @@ self.addEventListener("fetch", (event) => {
 
   if (url.pathname.startsWith("/api")) {
     const key = url.pathname + url.search;
-    if (CACHEABLE_API.test(key)) {
-      event.respondWith(networkFirst(request));
+    // Searches stay live-only: every pause in typing would leave a copy behind.
+    // So does "write it again", which an old copy must not pass for.
+    if (CACHEABLE_API.test(key) && !url.searchParams.has("q") && !url.searchParams.has("refresh")) {
+      const network = networkFirst(request);
+      event.waitUntil(network);
+      event.respondWith(
+        QUICK_READ.test(key) && request.cache !== "no-store"
+          ? orKeptCopy(network, READ_WAIT_MS, async () => {
+              const cached = await caches.match(request);
+              if (!cached) return undefined;
+              const copy = cached.clone();
+              void network.then((late) => tellIfNewer(request, copy, late));
+              return markFromCache(cached);
+            })
+          : network,
+      );
     }
+    return;
+  }
+
+  // Moving between pages inside the app fetches only the page's data (Next's
+  // RSC request), never its HTML. Offline that move becomes a full page load,
+  // so keep the HTML of every page visited this way too.
+  if (request.headers.get("RSC") && !request.headers.get("Next-Router-Prefetch")) {
+    event.waitUntil(keepPage(url.pathname));
     return;
   }
 
@@ -164,20 +245,23 @@ self.addEventListener("fetch", (event) => {
     // Visited pages are cached, so the app opens offline to real content;
     // a never-visited page falls back to Today, then the offline screen.
     const epoch = dataEpoch;
-    event.respondWith(
-      fetch(request)
-        .then((response) => {
-          if (response && response.status === 200) putData(request, response.clone(), epoch);
-          return response;
-        })
-        .catch(async () => {
-          const cached =
-            (await caches.match(request, { ignoreSearch: true })) ||
-            (await caches.match("/today")) ||
-            (await caches.match(OFFLINE_URL));
-          return cached ?? Response.error();
-        }),
-    );
+    const network = fetch(request)
+      .then((response) => {
+        if (isAway(response)) throw new Error("server away");
+        if (response && response.status === 200 && !isDoor(url.pathname)) {
+          putData(url.pathname, response.clone(), epoch);
+        }
+        return response;
+      })
+      .catch(async () => {
+        const cached =
+          (await keptPage(url)) ||
+          (await caches.match("/today")) ||
+          (await caches.match(OFFLINE_URL));
+        return cached ?? Response.error();
+      });
+    event.waitUntil(network);
+    event.respondWith(orKeptCopy(network, PAGE_WAIT_MS, () => keptPage(url)));
     return;
   }
 
@@ -186,6 +270,7 @@ self.addEventListener("fetch", (event) => {
     // pages cached before a deploy can still hydrate offline after it.
     event.respondWith(
       caches.match(request).then((cached) => {
+        if (cached && url.pathname.startsWith("/_next/static")) return cached;
         const network = fetch(request)
           .then((response) => {
             if (response && response.status === 200) {
@@ -202,7 +287,6 @@ self.addEventListener("fetch", (event) => {
 });
 
 self.addEventListener("message", (event) => {
-  if (event.data === "SKIP_WAITING") self.skipWaiting();
   // Sign-out (src/lib/offline.ts): drop the signed-in person's cached data,
   // then answer on the port so the page knows it is gone.
   if (event.data && event.data.type === "CLEAR_DATA") {
@@ -219,9 +303,16 @@ self.addEventListener("push", (event) => {
     data = { title: "DoneX", body: event.data ? event.data.text() : "" };
   }
   const title = data.title || "DoneX";
+  // The server knows only the home clock. A reminder's time is written here,
+  // on this phone's own, so that it matches the row a tap opens.
+  let body = data.body || "";
+  if (data.dueAt) {
+    const time = new Date(data.dueAt).toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" });
+    body = body.replace(/^Due at [\d:]+ [AP]M/, `Due at ${time}`);
+  }
   event.waitUntil(
     self.registration.showNotification(title, {
-      body: data.body || "",
+      body,
       icon: "/icons/icon-192.png",
       // Monochrome mask — Android renders only its alpha channel in the
       // status bar; a colour icon here shows up as a featureless box.
@@ -261,6 +352,18 @@ self.addEventListener("pushsubscriptionchange", (event) => {
   );
 });
 
+// Loading a page again drops what is half typed on it, so it is asked first
+// (Providers.tsx answers): only the page knows where it is, as a client's url
+// stays the one the app was opened at. No answer means go ahead.
+function isTyping(client, target) {
+  return new Promise((resolve) => {
+    const { port1, port2 } = new MessageChannel();
+    port1.onmessage = (e) => resolve(e.data === true);
+    client.postMessage({ tapped: target }, [port2]);
+    setTimeout(() => resolve(false), 500);
+  });
+}
+
 self.addEventListener("notificationclick", (event) => {
   event.notification.close();
   const target = (event.notification.data && event.notification.data.url) || "/today";
@@ -268,8 +371,10 @@ self.addEventListener("notificationclick", (event) => {
     self.clients.matchAll({ type: "window", includeUncontrolled: true }).then((clientList) => {
       for (const client of clientList) {
         if ("focus" in client) {
-          if ("navigate" in client) client.navigate(target).catch(() => undefined);
-          return client.focus();
+          const focused = client.focus();
+          return isTyping(client, target)
+            .then((typing) => typing || !("navigate" in client) || client.navigate(target).catch(() => undefined))
+            .then(() => focused);
         }
       }
       return self.clients.openWindow(target);

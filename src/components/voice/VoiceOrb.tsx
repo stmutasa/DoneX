@@ -1,6 +1,6 @@
 "use client";
 
-import { AnimatePresence, motion } from "framer-motion";
+import { cn } from "@/lib/utils";
 import type { VoicePhase } from "@/hooks/useVoiceConversation";
 
 const CONIC =
@@ -31,75 +31,46 @@ export function VoiceOrb({
       aria-label={label}
       className="relative grid h-[248px] w-[248px] shrink-0 place-items-center rounded-full outline-none"
     >
-      <motion.span
+      <span
         aria-hidden="true"
-        className="absolute h-[180px] w-[180px] rounded-full bg-sunrise blur-[56px]"
-        animate={{
+        className="absolute h-[180px] w-[180px] rounded-full bg-sunrise blur-[56px] transition-[opacity,transform] duration-200 ease-out"
+        style={{
           opacity: listening ? 0.5 + level * 0.4 : speaking ? 0.7 : thinking ? 0.5 : 0.42,
-          scale: listening ? 1 + level * 0.3 : speaking ? 1.12 : 1,
+          transform: `scale(${listening ? 1 + level * 0.3 : speaking ? 1.12 : 1})`,
         }}
-        transition={{ type: "spring", stiffness: 220, damping: 22 }}
       />
 
-      <AnimatePresence>
-        {speaking
-          ? [0, 1, 2].map((i) => (
-              <motion.span
-                key={`ripple-${i}`}
-                aria-hidden="true"
-                className="absolute h-[180px] w-[180px] rounded-full border border-accent"
-                initial={{ scale: 1, opacity: 0.45 }}
-                animate={{ scale: 1.75, opacity: 0 }}
-                exit={{ opacity: 0 }}
-                transition={{ repeat: Infinity, duration: 2.2, delay: i * 0.72, ease: "easeOut" }}
-              />
-            ))
-          : null}
-      </AnimatePresence>
+      {speaking
+        ? [0, 720, 1440].map((delay) => (
+            <span
+              key={delay}
+              aria-hidden="true"
+              className="absolute h-[180px] w-[180px] animate-ripple rounded-full border border-accent"
+              style={{ animationDelay: `${delay}ms` }}
+            />
+          ))
+        : null}
 
-      <AnimatePresence>
-        {thinking ? (
-          <motion.span
-            aria-hidden="true"
-            className="absolute h-[206px] w-[206px] rounded-full"
-            style={{
-              background: CONIC,
-              WebkitMaskImage: RING_MASK,
-              maskImage: RING_MASK,
-            }}
-            initial={{ opacity: 0 }}
-            animate={{ opacity: 0.95, rotate: 360 }}
-            exit={{ opacity: 0 }}
-            transition={{
-              rotate: { repeat: Infinity, duration: 2.6, ease: "linear" },
-              opacity: { duration: 0.3 },
-            }}
-          />
-        ) : null}
-      </AnimatePresence>
+      {thinking ? (
+        <span
+          aria-hidden="true"
+          className="absolute h-[206px] w-[206px] animate-spin rounded-full opacity-95 [animation-duration:2.6s]"
+          style={{ background: CONIC, WebkitMaskImage: RING_MASK, maskImage: RING_MASK }}
+        />
+      ) : null}
 
-      <motion.span
+      <span
         aria-hidden="true"
-        className="relative h-[180px] w-[180px] rounded-full bg-sunrise"
-        style={{ boxShadow: "0 0 60px var(--accent-glow), inset 0 -18px 40px var(--accent-glow)" }}
-        animate={
-          listening
-            ? { scale: 1 + level * 0.14 }
-            : speaking
-              ? { scale: [1, 1.035, 1] }
-              : thinking
-                ? { scale: [1, 1.02, 1] }
-                : { scale: [1, 1.045, 1] }
-        }
-        transition={
-          listening
-            ? { type: "spring", stiffness: 320, damping: 18 }
-            : {
-                repeat: Infinity,
-                duration: speaking ? 1.1 : thinking ? 2 : 3.8,
-                ease: "easeInOut",
-              }
-        }
+        className={cn(
+          "relative h-[180px] w-[180px] rounded-full bg-sunrise",
+          listening ? "transition-transform duration-100 ease-out" : "animate-swell",
+          speaking && "[--swell:1.035] [animation-duration:1.1s]",
+          thinking && "[--swell:1.02] [animation-duration:2s]",
+        )}
+        style={{
+          boxShadow: "0 0 60px var(--accent-glow), inset 0 -18px 40px var(--accent-glow)",
+          transform: listening ? `scale(${1 + level * 0.14})` : undefined,
+        }}
       />
     </button>
   );

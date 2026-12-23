@@ -9,6 +9,8 @@ export const dynamic = "force-dynamic";
 
 const bodySchema = z.object({
   provider: z.enum(["openai", "anthropic", "gemini", "custom"]).optional(),
+  /** a choice not saved yet; without one, what is saved or that provider's newest */
+  model: z.string().max(200).optional(),
 });
 
 export async function POST(req: Request): Promise<Response> {
@@ -33,5 +35,5 @@ export async function POST(req: Request): Promise<Response> {
     return NextResponse.json({ error: "AI not configured" }, { status: 409 });
   }
 
-  return NextResponse.json(await testProvider(provider));
+  return NextResponse.json(await testProvider(provider, parsed.data.model));
 }

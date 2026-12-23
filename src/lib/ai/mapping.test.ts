@@ -4,7 +4,7 @@ import { isoWeekKey } from "@/lib/utils";
 import { SseDecoder, parseSseBlock, sseFrame } from "@/lib/ai/sse";
 import { extractJsonObject } from "@/lib/ai/json";
 import { cleanProviderMessage } from "@/lib/ai/provider";
-import { isoWeekRange } from "@/lib/ai/generate";
+import { weekRange } from "@/lib/reviewWeek";
 import { conversationTitleFrom, historyTurns } from "@/lib/ai/chat";
 import { toAnthropicMessages } from "@/lib/ai/anthropic";
 import {
@@ -16,7 +16,7 @@ import {
 import {
   TOOLS,
   findTool,
-  parseDueInput,
+  readDueInput,
   toAnthropicTools,
   toOpenAiTools,
 } from "@/lib/ai/tools";
@@ -216,32 +216,31 @@ describe("model registry filtering", () => {
 
 describe("argument coercion", () => {
   it("reads bare dates as all-day local days", () => {
-    expect(parseDueInput("2026-08-09", "America/New_York")).toEqual({
+    expect(readDueInput("2026-08-09", "America/New_York")).toEqual({
       dueAt: "2026-08-09T04:00:00.000Z",
       allDay: true,
     });
   });
 
   it("reads zone-less datetimes as wall-clock time in the user tz", () => {
-    expect(parseDueInput("2026-08-09T15:00", "America/New_York")).toEqual({
+    expect(readDueInput("2026-08-09T15:00", "America/New_York")).toEqual({
       dueAt: "2026-08-09T19:00:00.000Z",
       allDay: false,
     });
   });
 
   it("passes zoned timestamps through untouched", () => {
-    expect(parseDueInput("2026-08-09T19:00:00Z", "America/New_York")).toEqual({
+    expect(readDueInput("2026-08-09T19:00:00Z", "America/New_York")).toEqual({
       dueAt: "2026-08-09T19:00:00.000Z",
       allDay: false,
     });
   });
 
-  it("treats null and junk as no due date, and absent as untouched", () => {
-    expect(parseDueInput(null, "UTC")).toEqual({ dueAt: null, allDay: false });
-    expect(parseDueInput("someday", "UTC")).toEqual({ dueAt: null, allDay: false });
-    expect(parseDueInput(undefined, "UTC")).toBeUndefined();
+  it("treats null as no due date, junk as junk, and absent as untouched", () => {
+    expect(readDueInput(null, "UTC")).toEqual({ dueAt: null, allDay: false });
+    expect(readDueInput("someday", "UTC")).toBe("invalid");
+    expect(readDueInput(undefined, "UTC")).toBeUndefined();
   });
-
 });
 
 describe("JSON extraction from model replies", () => {
@@ -348,14 +347,14 @@ describe("conversation turn mapping", () => {
 
 describe("ISO week ranges", () => {
   it("spans Monday to Sunday of the requested week", () => {
-    expect(isoWeekRange("2026-W01")).toEqual({ from: "2025-12-29", to: "2026-01-04" });
-    expect(isoWeekRange("2026-W32")).toEqual({ from: "2026-08-03", to: "2026-08-09" });
+    expect(weekRange("2026-W01")).toEqual({ from: "2025-12-29", to: "2026-01-04" });
+    expect(weekRange("2026-W32")).toEqual({ from: "2026-08-03", to: "2026-08-09" });
   });
 
   it("agrees with isoWeekKey for dates across the year", () => {
     for (const day of ["2026-01-01", "2026-03-15", "2026-08-08", "2026-12-31", "2027-01-03"]) {
       const key = isoWeekKey(new Date(`${day}T12:00:00Z`), "UTC");
-      const { from, to } = isoWeekRange(key);
+      const { from, to } = weekRange(key)!;
       expect(from <= day && day <= to).toBe(true);
       expect(new Date(`${to}T00:00:00Z`).getUTCDay()).toBe(0); // Sunday
       expect(new Date(`${from}T00:00:00Z`).getUTCDay()).toBe(1); // Monday

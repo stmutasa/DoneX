@@ -1,9 +1,10 @@
 /**
- * Google OAuth 2.0 (installed-app style, single user) over plain fetch.
+ * Google OAuth 2.0 over plain fetch, for the owner's account.
  * The googleapis SDK is intentionally not used — REST only.
  */
 import "server-only";
 import crypto from "crypto";
+import { tokenMatches } from "@/lib/auth";
 import { googleRepo, settingsRepo, type GoogleTokens } from "@/lib/db/repos";
 
 const AUTH_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
@@ -22,6 +23,8 @@ export const GOOGLE_SCOPES = [
 
 export const GOOGLE_NOT_CONNECTED = "Google is not connected — connect it in Settings";
 export const GOOGLE_EXPIRED = "Google connection expired — reconnect in Settings";
+/** Set when Google ends the connection; cleared by a reconnect or a disconnect. */
+export const KV_EXPIRED = "google.expired";
 export const GOOGLE_NOT_CONFIGURED =
   "Google client ID / secret are missing — add them in Settings";
 export const GOOGLE_NO_REFRESH_TOKEN =
@@ -100,10 +103,7 @@ export function buildAuthorizeUrl(request: Request): string {
 export function consumeState(state: string | null): boolean {
   const expected = settingsRepo.getKV(STATE_KEY);
   settingsRepo.setKV(STATE_KEY, "");
-  if (!expected || !state) return false;
-  const a = Buffer.from(expected);
-  const b = Buffer.from(state);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
+  return !!expected && !!state && tokenMatches(state, expected);
 }
 
 // ── Token exchange / refresh ───────────────────────────────────────────────
@@ -180,7 +180,14 @@ export async function exchangeCode(code: string, request: Request): Promise<Goog
     scopes: (body.scope || GOOGLE_SCOPES.join(" ")).split(" ").filter(Boolean),
   };
   googleRepo.save(tokens);
+  settingsRepo.setKV(KV_EXPIRED, "");
   return tokens;
+}
+
+/** Google ended the connection itself, and nobody has reconnected since. Not
+ *  the same as never connected, or disconnected on purpose. */
+export function googleExpired(): boolean {
+  return !isGoogleConnected() && settingsRepo.getKV(KV_EXPIRED) === "1";
 }
 
 async function refreshTokens(tokens: GoogleTokens): Promise<string> {
@@ -205,6 +212,7 @@ async function refreshTokens(tokens: GoogleTokens): Promise<string> {
   if (!body.access_token) {
     if (body.error === "invalid_grant") {
       googleRepo.clear();
+      settingsRepo.setKV(KV_EXPIRED, "1");
       throw new Error(GOOGLE_EXPIRED);
     }
     throw new Error(body.error_description || body.error || "Google token refresh failed");

@@ -50,11 +50,6 @@ export const IconChevronDown = (p: P) => (
     <path d="m6 9 6 6 6-6" />
   </Svg>
 );
-export const IconChevronUp = (p: P) => (
-  <Svg {...p}>
-    <path d="m18 15-6-6-6 6" />
-  </Svg>
-);
 export const IconSearch = (p: P) => (
   <Svg {...p}>
     <circle cx="11" cy="11" r="7" />
@@ -252,11 +247,6 @@ export const IconExternal = (p: P) => (
   <Svg {...p}>
     <path d="M15 3h6v6M10.5 13.5 21 3" />
     <path d="M19 14v5a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h5" />
-  </Svg>
-);
-export const IconMenu = (p: P) => (
-  <Svg {...p}>
-    <path d="M4 6.5h16M4 12h16M4 17.5h16" />
   </Svg>
 );
 export const IconLink = (p: P) => (

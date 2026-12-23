@@ -8,13 +8,13 @@ import { fetcher, tripsApi } from "@/lib/api";
 import type { Trip } from "@/lib/trips";
 import { offsetGapHours, tripNights } from "@/lib/trips";
 import { dueLabel, keyToDate } from "@/lib/format";
+import { useKeptAnswer } from "@/hooks/useKeptAnswer";
 import { Button } from "@/components/ui/Button";
 import { useToast } from "@/components/ui/Toast";
 
 interface Payload {
   active: Trip | null;
   upcoming: Trip | null;
-  upcomingPacking: string[];
   /** home's UTC offset right now, from the account's time zone */
   homeOffsetMinutes?: number | null;
 }
@@ -33,12 +33,14 @@ function whenLabel(iso: string, day: string | undefined): string {
 /** The card's heading. A trip nothing names (a hotel booking with no city in
  *  it) is just "away", or a trip so many days off. */
 function headline(trip: Trip, away: boolean): string {
-  const place = away ? (trip.here ?? trip.destination) : trip.destination;
-  if (away) return place ? `In ${place}` : "Away";
-  if (place) return `${place} in a few days`;
+  if (away) {
+    const here = trip.here ?? trip.destination;
+    return here ? `In ${here}` : "Away";
+  }
+  const name = trip.destination ?? "Trip";
   const start = trip.startDay ? keyToDate(trip.startDay) : new Date(trip.start);
   const days = differenceInCalendarDays(start, new Date());
-  return days <= 0 ? "Trip today" : days === 1 ? "Trip tomorrow" : `Trip in ${days} days`;
+  return days <= 0 ? `${name} today` : days === 1 ? `${name} tomorrow` : `${name} in ${days} days`;
 }
 
 /**
@@ -48,7 +50,8 @@ function headline(trip: Trip, away: boolean): string {
  */
 export function TripCard() {
   const toast = useToast();
-  const { data } = useSWR<Payload>("/api/trips", fetcher, { refreshInterval: 30 * 60_000 });
+  const { data: live } = useSWR<Payload>("/api/trips", fetcher, { refreshInterval: 30 * 60_000 });
+  const data = useKeptAnswer("/api/trips", live);
   const [making, setMaking] = useState(false);
   const [madeId, setMadeId] = useState<string | null>(null);
 
@@ -66,11 +69,13 @@ export function TripCard() {
       setMadeId(res.noteId);
       const place = trip.destination;
       toast.success(
-        res.added > 0
-          ? `Packing list${place ? ` for ${place}` : ""} ready — ${res.added} items`
-          : place
-            ? `The ${place} list is already up to date`
-            : "Already on your list",
+        res.again
+          ? `The ${place ? `${place} ` : ""}list from last time is ready to tick off again`
+          : res.added > 0
+            ? `Packing list${place ? ` for ${place}` : ""} ready — ${res.added} items`
+            : place
+              ? `The ${place} list is already up to date`
+              : "Already on your list",
       );
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not build that list");

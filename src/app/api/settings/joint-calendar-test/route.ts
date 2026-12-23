@@ -28,6 +28,7 @@ export async function POST(req: NextRequest) {
   const window = {
     fromIso: isoFromLocal(todayKey, "00:00", settings.tz),
     toIso: isoFromLocal(addDaysToDateKey(todayKey, 7), "00:00", settings.tz),
+    fresh: true,
   };
 
   const result =
@@ -51,9 +52,9 @@ export async function POST(req: NextRequest) {
   const count = result.events.length;
   const how =
     result.source === "google-shared"
-      ? "shared Google calendar"
+      ? "the shared Google calendar"
       : result.source === "ics"
-        ? "calendar link"
+        ? "the calendar link"
         : "your Google calendar";
   return NextResponse.json({
     ok: true,
@@ -61,7 +62,7 @@ export async function POST(req: NextRequest) {
     count,
     message:
       count > 0
-        ? `Connected — ${count} event${count === 1 ? "" : "s"} in the next 7 days from the ${how}.`
-        : `Connected to the ${how}, but there's nothing scheduled in the next 7 days.`,
+        ? `Connected — ${count} event${count === 1 ? "" : "s"} in the next 7 days from ${how}.`
+        : `Connected to ${how}, but there's nothing scheduled in the next 7 days.`,
   });
 }

@@ -1,27 +1,27 @@
 import { describe, expect, it } from "vitest";
 import {
-  calendarDaysUntil,
   dueLabelIn,
   isOverdueIn,
   runtimeZone,
   timeIn,
 } from "@/lib/tzLabels";
+import { daysUntil } from "@/lib/deadline";
 
 // vitest runs in UTC here, like the server. The user is in New York.
 const TZ = "America/New_York";
 const MORNING = new Date("2026-10-27T11:00:00Z"); // Tue 7:00 AM EDT
 const EVENING = new Date("2026-10-27T22:00:00Z"); // Tue 6:00 PM EDT
 
-describe("calendarDaysUntil", () => {
+describe("daysUntil", () => {
   it("counts local days, not 24-hour blocks", () => {
-    expect(calendarDaysUntil("2026-10-28T01:00:00Z", TZ, MORNING)).toBe(0); // Tue 9 PM
-    expect(calendarDaysUntil("2026-10-28T13:00:00Z", TZ, EVENING)).toBe(1); // Wed 9 AM
-    expect(calendarDaysUntil("2026-10-26T23:00:00Z", TZ, EVENING)).toBe(-1); // Mon 7 PM
+    expect(daysUntil("2026-10-28T01:00:00Z", TZ, MORNING)).toBe(0); // Tue 9 PM
+    expect(daysUntil("2026-10-28T13:00:00Z", TZ, EVENING)).toBe(1); // Wed 9 AM
+    expect(daysUntil("2026-10-26T23:00:00Z", TZ, EVENING)).toBe(-1); // Mon 7 PM
   });
 
   it("is still one day across the end of daylight time", () => {
     // Sun Nov 1 noon EDT-turned-EST to Mon Nov 2 noon EST is 25 hours.
-    expect(calendarDaysUntil("2026-11-02T17:00:00Z", TZ, new Date("2026-11-01T17:00:00Z"))).toBe(1);
+    expect(daysUntil("2026-11-02T17:00:00Z", TZ, new Date("2026-11-01T17:00:00Z"))).toBe(1);
   });
 });
 

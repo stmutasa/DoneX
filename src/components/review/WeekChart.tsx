@@ -118,7 +118,7 @@ export function WeekChart({ week, className }: { week: Day[]; className?: string
 
       <figcaption className="sr-only">
         <table>
-          <caption>Tasks completed per day this week</caption>
+          <caption>Tasks completed per day, last 7 days</caption>
           <tbody>
             {days.map((d) => (
               <tr key={d.dateLocal}>

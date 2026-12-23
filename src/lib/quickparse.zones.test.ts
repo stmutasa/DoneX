@@ -65,3 +65,49 @@ for (const zone of ["UTC", "America/New_York", "America/Los_Angeles", "Asia/Kolk
     });
   });
 }
+
+// A one-off time is read on the phone that typed it. Whole days and repeats
+// stay on the home calendar, where every row and the Today list read them.
+describe("quick add away from home", () => {
+  const typed = (text: string, at: string, phone: string) =>
+    parseQuickAdd(text, TZ, new Date(at), true, phone).draft;
+  const on = (iso: string | null | undefined, tz: string) => `${localDateKey(iso!, tz)} ${localTimeKey(iso!, tz)}`;
+  const LA = "America/Los_Angeles";
+  // Tue Dec 22 2026 in each city.
+  it.each([
+    ["call mom 5pm", "2026-12-22T18:00:00Z", LA, "2026-12-22 17:00"],
+    ["take meds at noon", "2026-12-22T18:00:00Z", LA, "2026-12-22 12:00"],
+    ["call hotel tonight 11pm", "2026-12-23T06:30:00Z", LA, "2026-12-22 23:00"],
+    ["call mom tomorrow 9am", "2026-12-23T06:30:00Z", LA, "2026-12-23 09:00"],
+    ["call mom 5pm", "2026-12-22T10:00:00Z", "Europe/London", "2026-12-22 17:00"],
+    ["call mom tomorrow 9am", "2026-12-21T23:00:00Z", "Asia/Tokyo", "2026-12-23 09:00"],
+  ])("%s, typed at %s in %s, is %s there", (text, at, phone, want) => {
+    expect(on(typed(text, at, phone).dueAt, phone)).toBe(want);
+  });
+
+  it.each([
+    // 10:30 PM: home is on the 23rd already.
+    ["pay rent tomorrow", "2026-12-23T06:30:00Z", LA, "2026-12-23"],
+    // The 22nd is over at home, and would be overdue at once.
+    ["take out trash tonight", "2026-12-23T06:30:00Z", LA, "2026-12-23"],
+    // 8 AM: home is still on the 21st.
+    ["pay rent tomorrow", "2026-12-21T23:00:00Z", "Asia/Tokyo", "2026-12-23"],
+  ])("%s, typed at %s in %s, is all day %s at home", (text, at, phone, want) => {
+    const draft = typed(text, at, phone);
+    expect([draft.allDay, on(draft.dueAt, TZ)]).toEqual([true, `${want} 00:00`]);
+  });
+
+  // The hour of another zone falls on another day at home, so a repeat that has
+  // already started has to step past its first days without standing still.
+  it.each([
+    ["call every day at 9am GMT starting dec 21", "2026-12-23T09:00:00.000Z"],
+    ["take pill every day 11pm PT starting dec 21", "2026-12-23T07:00:00.000Z"],
+    ["sync weekly 1am UTC starting dec 15", "2026-12-29T01:00:00.000Z"],
+  ])("%s comes to an end", (text, want) => {
+    expect(typed(text, "2026-12-22T15:20:00Z", TZ).dueAt).toBe(want);
+  });
+
+  it("keeps a repeat's hour and day on the home clock", () => {
+    expect(on(typed("gym every monday 6am", "2026-12-22T18:00:00Z", LA).dueAt, TZ)).toBe("2026-12-28 06:00");
+  });
+});

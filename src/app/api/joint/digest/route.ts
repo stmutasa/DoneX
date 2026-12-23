@@ -2,8 +2,8 @@
  * Your own morning-digest schedule for the shared list.
  *
  * Both people reach this one, and each can only see and change their own
- * setting — the partner has no way into Settings, so without this she could
- * never move her own alarm.
+ * setting — the partner has no way into Settings, so without this they could
+ * never move their own alarm.
  */
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";

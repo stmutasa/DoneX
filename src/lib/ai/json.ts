@@ -25,13 +25,6 @@ export function asNumber(value: unknown): number | null {
   return null;
 }
 
-export function asBoolean(value: unknown): boolean | null {
-  if (typeof value === "boolean") return value;
-  if (value === "true") return true;
-  if (value === "false") return false;
-  return null;
-}
-
 export function asArray(value: unknown): unknown[] {
   return Array.isArray(value) ? value : [];
 }

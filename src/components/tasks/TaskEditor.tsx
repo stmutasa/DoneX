@@ -1,10 +1,12 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import useSWR from "swr";
 import { fetcher, keys, projectsApi, tasksApi } from "@/lib/api";
 import type { Priority, Project, RecurrenceRule, SessionRole, Task, TaskDraft } from "@/lib/types";
+import { useMe } from "@/hooks/useMe";
 import { useDisplayTimeZone } from "@/hooks/useDisplayTimeZone";
+import { firstOccurrenceKey } from "@/lib/recurrence";
 import { addDaysToDateKey, cn } from "@/lib/utils";
 import { useAutoGrow } from "@/hooks/useAutoGrow";
 import { Button, IconButton } from "@/components/ui/Button";
@@ -22,10 +24,11 @@ import {
   buildDraft,
   changedFields,
   defaultTime,
-  firstOccurrenceKey,
   isAllDay,
+  mergeState,
   stateFrom,
   todayKey,
+  withDueDate,
   type FormState,
 } from "./taskForm";
 
@@ -55,12 +58,7 @@ export function TaskEditor({
   const confirm = useConfirm();
   const toast = useToast();
 
-  const { data: me } = useSWR<{
-    role: SessionRole;
-    ownerName: string;
-    partnerName: string;
-    tz?: string;
-  }>(open ? keys.me() : null, fetcher);
+  const me = useMe();
   // All-day dates are midnight in the app's time zone (settings.tz), not the
   // device's. They are read in the display zone (format.allDayKey), so write
   // in that same zone; me.tz and then the device zone cover it being unset.
@@ -76,25 +74,33 @@ export function TaskEditor({
   const [newProject, setNewProject] = useState("");
   const [creatingProject, setCreatingProject] = useState(false);
   const notesRef = useRef<HTMLTextAreaElement>(null);
+  /** Counts openings: a slow save must not close whatever was opened since. */
+  const session = useRef(0);
 
   useAutoGrow(notesRef, form.notes, 260);
 
+  const myRole: SessionRole = me?.role ?? "owner";
+  // Projects, tags and place search are the owner's; a shared task has no project.
+  const owner = myRole === "owner";
+  const filesProjects = owner && task?.space !== "joint";
   const { data: projectData, mutate: mutateProjects } = useSWR<{ projects: Project[] }>(
-    open ? keys.projects() : null,
+    open && filesProjects ? keys.projects() : null,
     fetcher,
   );
-  const { data: tagData } = useSWR<{ tags: string[] }>(open ? keys.tags() : null, fetcher);
-  const myRole: SessionRole = me?.role ?? "owner";
+  const { data: tagData } = useSWR<{ tags: string[] }>(open && owner ? keys.tags() : null, fetcher);
   const theirRole: SessionRole = myRole === "owner" ? "partner" : "owner";
   const theirName =
     (myRole === "owner" ? me?.partnerName : me?.ownerName) || "Them";
-  const projects = useMemo(() => projectData?.projects ?? [], [projectData]);
+  // A task can still be in a project that was archived since.
+  const projects = (projectData?.projects ?? []).filter((p) => !p.archived || p.id === form.projectId);
 
   useEffect(() => {
     if (!open) return;
+    session.current += 1;
     const next = stateFrom(task, initial);
     baseRef.current = next;
     setForm(next);
+    setSaving(false);
     setSubtasks(task?.subtasks ?? []);
     setSubtaskDraft("");
     setCreatingProject(false);
@@ -102,28 +108,29 @@ export function TaskEditor({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, task?.id]);
 
-  // The app's time zone can arrive just after the sheet opens. Re-read the
-  // dates with it, but only while nothing has been touched yet.
+  // Someone else changed it while it is open here: take their changes in, so
+  // saving ours doesn't put the old values back.
   useEffect(() => {
-    if (!open || JSON.stringify(form) !== JSON.stringify(baseRef.current)) return;
+    if (!open) return;
+    const base = baseRef.current;
     const next = stateFrom(task, initial);
     baseRef.current = next;
-    setForm(next);
+    setForm((p) => mergeState(p, base, next));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [tz]);
+  }, [task?.updatedAt]);
 
   const set = <K extends keyof FormState>(key: K, value: FormState[K]) =>
     setForm((prev) => ({ ...prev, [key]: value }));
 
-  const setDueDate = (dueDate: string) =>
-    setForm((p) => ({ ...p, dueDate, dateFromRepeat: false }));
+  const setDueDate = (dueDate: string) => setForm((p) => withDueDate(p, dueDate));
 
   const quickDate = (offset: number | null) => {
     if (offset === null) {
       setForm((p) => ({ ...p, dueDate: "", dueTime: "", allDay: false, dateFromRepeat: false }));
       return;
     }
-    setDueDate(addDaysToDateKey(todayKey(tz), offset));
+    // A time counts on this device's clock (composeDue), an all-day date at home.
+    setDueDate(addDaysToDateKey(todayKey(form.dueTime && !form.allDay ? undefined : tz), offset));
   };
 
   // Turning All-day off shows the time it will use instead of keeping a
@@ -145,12 +152,11 @@ export function TaskEditor({
           recurrence,
           dueDate: firstOccurrenceKey(recurrence, todayKey(tz)),
           dateFromRepeat: true,
+          ruleFollowsDate: true,
         };
       }
-      if (!recurrence && p.dateFromRepeat) {
-        return { ...p, recurrence, dueDate: "", dueTime: "", dateFromRepeat: false };
-      }
-      return { ...p, recurrence };
+      const chosen = { ...p, recurrence, dateFromRepeat: false, ruleFollowsDate: false };
+      return !recurrence && p.dateFromRepeat ? { ...chosen, dueDate: "", dueTime: "" } : chosen;
     });
 
   const submit = async () => {
@@ -160,10 +166,14 @@ export function TaskEditor({
         ? { ...form, dueDate: firstOccurrenceKey(form.recurrence, todayKey(tz)) }
         : form;
     const draft = buildDraft(filled, tz);
+    // As it is now: what others change while a subtask is being sent isn't an edit made here.
+    const base = buildDraft(baseRef.current, tz);
     if (!draft.title) {
       toast.error("Give it a title first");
       return;
     }
+    const mine = session.current;
+    const done = () => session.current === mine && onClose();
     setSaving(true);
     try {
       if (onSubmitDraft) {
@@ -172,30 +182,43 @@ export function TaskEditor({
         } catch {
           return; // the caller has said what went wrong; keep the edits open
         }
-        onClose();
+        done();
         return;
       }
-      if (task) {
-        const patch = changedFields(buildDraft(baseRef.current, tz), draft);
-        if (!Object.keys(patch).length) {
-          onClose();
-          return;
-        }
-        const saved = await save(task.id, patch);
-        if (saved) {
-          onSaved?.(saved);
-          onClose();
-        }
+      // A subtask still in its box counts as typed.
+      if (task && subtaskDraft.trim() && !(await addSubtask())) return;
+      const patch = task && changedFields(base, draft);
+      if (patch && !Object.keys(patch).length) {
+        done();
         return;
       }
-      const saved = await create(draft);
+      const saved = task && patch ? await save(task.id, patch) : await create(draft);
       if (saved) {
         onSaved?.(saved);
-        onClose();
+        done();
       }
     } finally {
-      setSaving(false);
+      if (session.current === mine) setSaving(false);
     }
+  };
+
+  /** Tapping outside, swiping down, Escape or back: easy to do by accident. */
+  const dismiss = async () => {
+    const edited =
+      !!subtaskDraft.trim() ||
+      // Opened from quick add, its text exists nowhere else.
+      (!task && !onSubmitDraft && !!form.title.trim()) ||
+      Object.keys(changedFields(buildDraft(baseRef.current, tz), buildDraft(form, tz))).length > 0;
+    if (edited && !saving) {
+      const discard = await confirm({
+        title: "Discard your changes?",
+        confirmLabel: "Discard",
+        cancelLabel: "Keep editing",
+        destructive: true,
+      });
+      if (!discard) return;
+    }
+    onClose();
   };
 
   const onDelete = async () => {
@@ -207,9 +230,10 @@ export function TaskEditor({
       destructive: true,
     });
     if (!ok) return;
+    const mine = session.current;
     if (await remove(task.id)) {
       toast.success("Task deleted");
-      onClose();
+      if (session.current === mine) onClose();
     }
   };
 
@@ -227,9 +251,11 @@ export function TaskEditor({
     }
   };
 
-  const addSubtask = async () => {
+  /** False when it failed; its text is back in the box then. */
+  const addSubtask = async (): Promise<boolean> => {
     const title = subtaskDraft.trim();
-    if (!title || !task) return;
+    if (!title || !task) return true;
+    const mine = session.current;
     setSubtaskDraft("");
     try {
       // The server files a child in its parent's space; sending it too is harmless.
@@ -239,13 +265,13 @@ export function TaskEditor({
         space: task.space,
       });
       revalidate();
-      if (child.parentId !== task.id) {
-        toast.error("Added as a separate task, not a subtask");
-        return;
-      }
-      setSubtasks((prev) => [...prev, child]);
+      if (child.parentId !== task.id) toast.error("Added as a separate task, not a subtask");
+      else if (session.current === mine) setSubtasks((prev) => [...prev, child]);
+      return true;
     } catch (err) {
+      if (session.current === mine) setSubtaskDraft((typed) => typed || title);
       toast.error(err instanceof Error ? err.message : "Could not add subtask");
+      return false;
     }
   };
 
@@ -285,12 +311,12 @@ export function TaskEditor({
   return (
     <Sheet
       open={open}
-      onClose={onClose}
+      onClose={() => void dismiss()}
       size="lg"
       title={task ? "Edit task" : "New task"}
       actions={
         task ? (
-          <IconButton label="Delete task" size="sm" onClick={onDelete} className="text-danger">
+          <IconButton label="Delete task" size="sm" onClick={onDelete} className="!text-danger">
             <IconTrash className="h-[18px] w-[18px]" />
           </IconButton>
         ) : null
@@ -311,7 +337,7 @@ export function TaskEditor({
           value={form.title}
           onChange={(e) => set("title", e.target.value)}
           placeholder="What needs doing?"
-          autoFocus={!task}
+          autoFocus={!task && !initial?.title}
           className="w-full bg-transparent text-[19px] font-medium text-ink outline-none placeholder:text-faint"
         />
 
@@ -340,12 +366,14 @@ export function TaskEditor({
           <div className="flex gap-2">
             <input
               type="date"
+              aria-label="Due date"
               value={form.dueDate}
               onChange={(e) => setDueDate(e.target.value)}
               className="h-11 flex-1 rounded-xl border border-stroke bg-elev px-3 text-[15px] text-ink outline-none"
             />
             <input
               type="time"
+              aria-label="Due time"
               value={form.dueTime}
               disabled={form.allDay || !form.dueDate}
               onChange={(e) => set("dueTime", e.target.value)}
@@ -432,46 +460,52 @@ export function TaskEditor({
           />
         </div>
 
-        <div>
-          <FieldLabel>Project</FieldLabel>
-          {creatingProject ? (
-            <div className="flex gap-2">
-              <Input
-                value={newProject}
-                autoFocus
-                placeholder="Project name"
-                onChange={(e) => setNewProject(e.target.value)}
-                onKeyDown={(e) => e.key === "Enter" && addProject()}
-              />
-              <Button variant="primary" onClick={addProject}>
-                Add
-              </Button>
-            </div>
-          ) : (
-            <div className="flex gap-2">
-              <Select value={form.projectId} onChange={(e) => set("projectId", e.target.value)}>
-                <option value="">No project</option>
-                {projects.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.icon} {p.name}
-                  </option>
-                ))}
-              </Select>
-              <Button
-                onClick={() => setCreatingProject(true)}
-                icon={<IconPlus className="h-4 w-4" />}
-                aria-label="New project"
-              >
-                New
-              </Button>
-            </div>
-          )}
-        </div>
+        {filesProjects ? (
+          <div>
+            <FieldLabel>Project</FieldLabel>
+            {creatingProject ? (
+              <div className="flex gap-2">
+                <Input
+                  value={newProject}
+                  autoFocus
+                  placeholder="Project name"
+                  onChange={(e) => setNewProject(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && addProject()}
+                />
+                <Button variant="primary" onClick={addProject}>
+                  Add
+                </Button>
+              </div>
+            ) : (
+              <div className="flex gap-2">
+                <Select value={form.projectId} onChange={(e) => set("projectId", e.target.value)}>
+                  <option value="">No project</option>
+                  {projects.map((p) => (
+                    <option key={p.id} value={p.id}>
+                      {p.icon} {p.name}
+                      {p.archived ? " (archived)" : ""}
+                    </option>
+                  ))}
+                </Select>
+                <Button
+                  onClick={() => setCreatingProject(true)}
+                  icon={<IconPlus className="h-4 w-4" />}
+                  aria-label="New project"
+                >
+                  New
+                </Button>
+              </div>
+            )}
+          </div>
+        ) : null}
 
-        <div>
-          <FieldLabel>Location</FieldLabel>
-          <LocationField value={form.location} onChange={(loc) => set("location", loc)} />
-        </div>
+        {/* The partner can see or remove a place, not search for one. */}
+        {owner || form.location ? (
+          <div>
+            <FieldLabel>Location</FieldLabel>
+            <LocationField value={form.location} onChange={(loc) => set("location", loc)} />
+          </div>
+        ) : null}
 
         <TagInput
           value={form.tags}
@@ -479,7 +513,11 @@ export function TaskEditor({
           suggestions={tagData?.tags ?? []}
         />
 
-        <RecurrenceBuilder value={form.recurrence} onChange={setRecurrence} />
+        <RecurrenceBuilder
+          value={form.recurrence}
+          anchor={form.dueDate && !form.dateFromRepeat ? form.dueDate : todayKey(tz)}
+          onChange={setRecurrence}
+        />
 
         {task ? (
           <div>
@@ -534,6 +572,13 @@ export function TaskEditor({
                     }
                   }}
                 />
+                <Button
+                  onClick={() => void addSubtask()}
+                  disabled={!subtaskDraft.trim()}
+                  icon={<IconPlus className="h-4 w-4" />}
+                >
+                  Add
+                </Button>
               </div>
             </div>
           </div>

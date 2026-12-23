@@ -2,14 +2,15 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireSession, sessionRole } from "@/lib/auth";
 import { projectsRepo, settingsRepo, tasksRepo } from "@/lib/db/repos";
+import { knownZone } from "@/lib/format";
+import { once } from "@/lib/once";
 import { parseQuickAdd } from "@/lib/quickparse";
+import { anchorRule } from "@/lib/recurrence";
 import { alertAssignee } from "@/lib/assignNotify";
+import { assignedTo, taskFields } from "@/lib/schemas";
 import type { TaskDraft, TaskListFilter } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
-
-/** Brackets the placeholder a "#word" hides behind while a quick-add is parsed. */
-const HASH_MASK = "";
 
 const VIEWS = ["today", "upcoming", "anytime", "all"] as const;
 type ViewParam = (typeof VIEWS)[number];
@@ -17,40 +18,11 @@ function isView(v: string): v is ViewParam {
   return (VIEWS as readonly string[]).includes(v);
 }
 
-const recurrenceSchema = z
-  .object({
-    freq: z.enum(["daily", "weekly", "monthly", "yearly"]),
-    interval: z.number().int().positive().optional(),
-    byWeekday: z.array(z.number().int().min(0).max(6)).optional(),
-    byMonthDay: z.number().int().min(1).max(31).optional(),
-  })
-  .nullable()
-  .optional();
-
-const locationSchema = z
-  .object({
-    name: z.string().min(1).max(200),
-    address: z.string().max(400),
-    lat: z.number().min(-90).max(90),
-    lng: z.number().min(-180).max(180),
-  })
-  .nullable()
-  .optional();
-
 const draftSchema = z.object({
   title: z.string(),
-  notes: z.string().optional(),
-  priority: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).optional(),
+  ...taskFields,
   space: z.enum(["personal", "joint"]).optional(),
-  assignedTo: z.enum(["owner", "partner"]).nullable().optional(),
-  dueAt: z.string().nullable().optional(),
-  dueKind: z.enum(["on", "by"]).optional(),
-  allDay: z.boolean().optional(),
-  projectId: z.string().nullable().optional(),
-  tags: z.array(z.string()).optional(),
-  parentId: z.string().nullable().optional(),
-  recurrence: recurrenceSchema,
-  location: locationSchema,
+  assignedTo,
 });
 
 export async function GET(req: NextRequest) {
@@ -87,44 +59,45 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "Invalid task" }, { status: 400 });
   }
 
+  // The app names a new task itself, so that sending one again after a lost
+  // answer gives back the task the first try made.
+  const id = z.string().uuid().safeParse((body as Record<string, unknown>).id).data;
+  const made = id ? tasksRepo.get(id) : null;
+  if (made) {
+    return role === "partner" && made.space !== "joint"
+      ? NextResponse.json({ error: "Not found" }, { status: 404 })
+      : NextResponse.json({ task: made });
+  }
+
   let draft: TaskDraft;
+  let projectName: string | undefined;
+  const { tz } = settingsRepo.getApp();
+  // Whether the date was chosen, rather than filled in for a repeat without one.
+  let dated = true;
   const quick = (body as Record<string, unknown>).quick;
   if (typeof quick === "string") {
-    const settings = settingsRepo.getApp();
     // Offline quick-adds carry the moment they were typed, so relative dates
     // parse against that instead of the (possibly next-day) sync time.
     const capturedAtRaw = (body as Record<string, unknown>).capturedAt;
     const capturedAt =
       typeof capturedAtRaw === "string" ? new Date(capturedAtRaw) : undefined;
     // Only the owner's personal list files into projects. Anywhere else a
-    // "#word" is just part of what was typed, so it stays in the title and
-    // never creates a project.
+    // "#word" is just part of what was typed, and never creates a project.
     const filesProjects = role === "owner" && (body as Record<string, unknown>).space !== "joint";
-    // Each "#word" is hidden whole behind a placeholder with no letters or
-    // digits, so neither the project parser nor the date parser sees it
-    // ("call #tomorrow" stays a title, not a due date).
-    const hidden: string[] = [];
-    const masked = filesProjects
-      ? quick
-      : quick.replace(/#[^\s#]*/g, (token) => {
-          hidden.push(token);
-          return `${HASH_MASK}${String.fromCharCode(0xe100 + hidden.length - 1)}${HASH_MASK}`;
-        });
-    const { draft: quickDraft, matchedText } = parseQuickAdd(masked, settings.tz, capturedAt);
+    // The clock on the phone it was typed on; an offline add keeps it.
+    const typedOn = (body as Record<string, unknown>).tz;
+    const phone = (typeof typedOn === "string" && knownZone(typedOn)) || tz;
+    const { draft: quickDraft, matchedText } = parseQuickAdd(quick, tz, capturedAt, filesProjects, phone);
     draft = quickDraft;
-    if (hidden.length) {
-      draft.title = draft.title.replace(
-        new RegExp(`${HASH_MASK}([\\ue100-\\uf8ff])${HASH_MASK}`, "g"),
-        (_m, ch: string) => hidden[ch.charCodeAt(0) - 0xe100] ?? ""
-      );
-    }
+    dated = !!matchedText.due;
     if ((body as Record<string, unknown>).space === "joint") draft.space = "joint";
     const tagged = (body as Record<string, unknown>).assignedTo;
     if (tagged === "owner" || tagged === "partner") draft.assignedTo = tagged;
-    if (filesProjects && matchedText.project) {
-      const project =
-        projectsRepo.findByName(matchedText.project) ?? projectsRepo.create({ name: matchedText.project });
-      draft.projectId = project.id;
+    if (filesProjects) {
+      // Added on a project's page, it belongs there, whatever "#word" it has.
+      const page = (body as Record<string, unknown>).projectId;
+      if (typeof page === "string" && projectsRepo.get(page)) draft.projectId = page;
+      else projectName = matchedText.project;
     }
   } else {
     const parsed = draftSchema.safeParse(body);
@@ -132,10 +105,15 @@ export async function POST(req: NextRequest) {
       return NextResponse.json({ error: "Invalid task" }, { status: 400 });
     }
     draft = parsed.data;
+    // Filed under a project deleted since, the task would be on no list at all.
+    if (draft.projectId && !projectsRepo.get(draft.projectId)) draft.projectId = null;
   }
 
   if (!draft.title.trim()) {
     return NextResponse.json({ error: "Title is required" }, { status: 400 });
+  }
+  if (projectName) {
+    draft.projectId = (projectsRepo.findByName(projectName) ?? projectsRepo.create({ name: projectName })).id;
   }
 
   // A subtask needs a real parent, and takes that parent's list. An empty id
@@ -164,8 +142,15 @@ export async function POST(req: NextRequest) {
   // Only the shared list has someone else to hand a task to.
   if (draft.space !== "joint") draft.assignedTo = null;
 
-  const task = tasksRepo.create(draft, role);
-  await alertAssignee(task, role, null);
+  // A monthly repeat keeps the day it starts on, so putting one date off can't
+  // move every later one. Without a chosen date it follows whichever it is given.
+  if (draft.recurrence && draft.dueAt && dated) {
+    draft.recurrence = anchorRule(draft.recurrence, new Date(draft.dueAt), tz);
+  }
+
+  // null: an earlier try made it, and it has been deleted since.
+  const task = once(req, () => tasksRepo.create(draft, role, id));
+  if (task) void alertAssignee(task, role, null);
   return NextResponse.json({ task });
 }
 

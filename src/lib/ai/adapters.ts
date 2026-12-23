@@ -1,6 +1,7 @@
 import { settingsRepo } from "@/lib/db/repos";
 import { localDateKey, nowIso } from "@/lib/utils";
 import type { AiFallbackEvent, AIProviderKind, ModelInfo } from "@/lib/types";
+import { resolveAiPatch } from "@/lib/aiModels";
 import { anthropicAdapter } from "@/lib/ai/anthropic";
 import { openaiAdapter } from "@/lib/ai/openai";
 import {
@@ -23,10 +24,33 @@ export async function readyConfig(): Promise<ProviderConfig> {
   const cfg = resolveConfig();
   if (!configReady(cfg)) throw new Error(NOT_CONFIGURED);
   if (cfg.model) return cfg;
-  await autoPickModelIfNeeded();
+  await pickModel(); // throws what the provider said: a dead key isn't "no model"
   const next = resolveConfig();
   if (!next.model) throw new Error(NO_MODEL);
   return next;
+}
+
+/**
+ * Give the active provider its newest model when it has none, and stay on it.
+ * Auto picks once: a later release, often a dearer one, never moves in by
+ * itself.
+ */
+async function pickModel(): Promise<void> {
+  const { provider } = settingsRepo.getApp().ai;
+  const cfg = resolveConfig(provider);
+  if (!configReady(cfg) || cfg.model) return;
+  const newest = (await adapterFor(cfg.kind).models(cfg))[0]?.id;
+  if (!newest) return;
+  // The list takes a moment. Its answer must not land on another provider, or
+  // over a model, chosen meanwhile.
+  const now = settingsRepo.getApp().ai;
+  if (now.provider !== provider || resolveConfig(provider).model) return;
+  settingsRepo.updateApp({ ai: resolveAiPatch(now, { model: newest }) });
+}
+
+/** The same for a save, which a provider that can't be reached must not fail. */
+export async function autoPickModelIfNeeded(): Promise<void> {
+  await pickModel().catch(() => undefined);
 }
 
 /**
@@ -63,10 +87,13 @@ export async function workingConfig(): Promise<{ cfg: ProviderConfig; standIn: s
     const backup = await fallbackConfig();
     if (!backup) throw err;
     const active = PROVIDER_NAME[settingsRepo.getApp().ai.provider];
+    const said = describeCallError(err);
     const why =
-      err instanceof Error && err.message === NO_MODEL
+      said === NO_MODEL
         ? `${active} has no model selected`
-        : `${active} has no API key set`;
+        : said === NOT_CONFIGURED
+          ? `${active} has no API key set`
+          : `${active}: ${said}`;
     return { cfg: backup, standIn: why };
   }
 }
@@ -146,16 +173,6 @@ export async function fallbackConfig(): Promise<ProviderConfig | null> {
   return { ...cfg, model };
 }
 
-/**
- * Every failure of the active provider is worth handing to the backup — a
- * missing or rejected key included, which is the case a backup is most for.
- * (This once excluded "no key" and "no model" on the theory that another
- * provider couldn't fix them; it can, and that exclusion left work stranded.)
- */
-export function isFailoverWorthy(_message: string): boolean {
-  return true;
-}
-
 export function recordFallback(from: AIProviderKind, to: ProviderConfig, reason: string): void {
   const event: AiFallbackEvent = {
     at: nowIso(),
@@ -169,7 +186,28 @@ export function recordFallback(from: AIProviderKind, to: ProviderConfig, reason:
   } catch {
     // Telling the user is a bonus; never fail the call over it.
   }
-  void alertIfNeedsYou(from, to, reason);
+  void alertIfNeedsYou(from, `Your backup (${to.model}) is covering until you fix it`, reason);
+}
+
+/** A backup that failed as well: why it was covering, then what went wrong. */
+export function backupFailed(why: string, backup: ProviderConfig, err: unknown): Error {
+  return new Error(
+    `${why} — and the ${backup.kind} backup (${backup.model}) also failed: ${describeCallError(err)}`,
+  );
+}
+
+/** Nothing could answer: the case that most needs saying out loud. */
+function alertStopped(
+  from: AIProviderKind,
+  reason: string,
+  backup?: { kind: AIProviderKind; reason: string },
+): void {
+  // Name whichever of the two only the owner can fix; the other may pass by itself.
+  const broken = backup && !needsOwner(reason) ? backup : { kind: from, reason };
+  const cover = backup
+    ? "The other one didn't answer either, so AI is off for now"
+    : "No backup can take over, so AI is off until you fix it";
+  void alertIfNeedsYou(broken.kind, cover, broken.reason, true);
 }
 
 const OWNER_FIX =
@@ -183,6 +221,10 @@ const OWNER_FIX =
 const OUT_OF_CREDIT = /exceeded your current quota|insufficient_quota/i;
 const RATE_LIMITED = /rate[- ]?limit|retry in|per minute|free_tier|RESOURCE_EXHAUSTED/i;
 
+/** A model the provider no longer serves, or never let this account use. */
+const MODEL_GONE =
+  /\bmodels?\b.{0,80}(?:does not exist|not found|no longer available|has been deprecated|may have been retired|decommissioned)/i;
+
 /**
  * Failures a retry won't cure: the key, the model or the account has to be
  * fixed by hand. Matched on the provider's own wording, since only the message
@@ -190,7 +232,11 @@ const RATE_LIMITED = /rate[- ]?limit|retry in|per minute|free_tier|RESOURCE_EXHA
  * a body the HTTP status is not in it.
  */
 export function needsOwner(reason: string): boolean {
-  return OWNER_FIX.test(reason) || (OUT_OF_CREDIT.test(reason) && !RATE_LIMITED.test(reason));
+  return (
+    OWNER_FIX.test(reason) ||
+    MODEL_GONE.test(reason) ||
+    (OUT_OF_CREDIT.test(reason) && !RATE_LIMITED.test(reason))
+  );
 }
 
 const KV_KEY_ALERT_DAY = "ai.lastKeyAlertDay";
@@ -198,24 +244,29 @@ const KV_KEY_ALERT_DAY = "ai.lastKeyAlertDay";
 /**
  * A backup quietly carrying the load is good; doing it for weeks because a key
  * is gone is not. When the cause is one only the owner can fix, say so on
- * their phone — at most once a day.
+ * their phone, at most once a day, and once more should the backup fail as well
+ * (`off`). `cover` says what is happening meanwhile.
  */
-async function alertIfNeedsYou(from: AIProviderKind, to: ProviderConfig, reason: string): Promise<void> {
+async function alertIfNeedsYou(from: AIProviderKind, cover: string, reason: string, off = false): Promise<void> {
   try {
     if (!needsOwner(reason)) return;
     // Your day, not UTC's — which turns over at 20:00 in New York.
     const today = localDateKey(new Date(), settingsRepo.getApp().tz);
-    if (settingsRepo.getKV(KV_KEY_ALERT_DAY) === today) return;
-    settingsRepo.setKV(KV_KEY_ALERT_DAY, today);
+    const told = settingsRepo.getKV(KV_KEY_ALERT_DAY);
+    if (told === `${today} off` || (told === today && !off)) return;
+    settingsRepo.setKV(KV_KEY_ALERT_DAY, off ? `${today} off` : today);
     const { sendPushToAll } = await import("@/lib/push");
     await sendPushToAll(
       {
         title: `${PROVIDER_NAME[from]} needs attention`,
-        body: `${reason}. Your backup (${to.model}) is covering until you fix it — keys are set in Railway → Variables.`,
+        body: `${reason.replace(/[.\s]+$/, "")}. ${cover} — ${
+          reason === NO_MODEL || MODEL_GONE.test(reason) ? "pick another model in Settings" : "keys are set in Railway → Variables"
+        }.`,
         url: "/settings/ai",
         tag: "ai-key-alert",
       },
       ["owner"],
+      { retry: true },
     );
   } catch {
     // never let an alert break the call it is about
@@ -232,45 +283,37 @@ export function lastFallbackEvent(): AiFallbackEvent | null {
 }
 
 /**
- * Run an AI call against the active provider, and if it fails for any reason
- * the standby could plausibly fix, run it again there. Keeps the app working
- * through an expired key, a rate limit or a provider outage.
+ * Run an AI call against the active provider, and if it fails for any reason,
+ * a missing or rejected key included, run it again on the backup. Keeps the
+ * app working through an expired key, a rate limit or a provider outage.
  */
 export async function callWithFailover<T>(
   run: (cfg: ProviderConfig, adapter: ProviderAdapter) => Promise<T>,
 ): Promise<T> {
-  const activeKind = settingsRepo.getApp().ai.provider;
-  const start = await workingConfig();
-
-  // The active provider can't run at all, so the backup does the work.
-  if (start.standIn) {
-    try {
-      const value = await run(start.cfg, adapterFor(start.cfg.kind));
-      recordFallback(activeKind, start.cfg, start.standIn);
-      return value;
-    } catch (backupErr) {
-      throw new Error(
-        `${start.standIn} — and the ${start.cfg.kind} backup (${start.cfg.model}) also failed: ${describeCallError(backupErr)}`,
-      );
+  const { provider } = settingsRepo.getApp().ai;
+  let backup: ProviderConfig | null = null;
+  let why: string;
+  try {
+    const start = await workingConfig();
+    if (!start.standIn) return await run(start.cfg, adapterFor(start.cfg.kind));
+    // The active provider can't run at all, so the backup does the work.
+    backup = start.cfg;
+    why = start.standIn;
+  } catch (err) {
+    why = describeCallError(err);
+    backup = await fallbackConfig();
+    if (!backup) {
+      alertStopped(provider, why);
+      throw err;
     }
   }
-
-  const primary = start.cfg;
   try {
-    return await run(primary, adapterFor(primary.kind));
+    const value = await run(backup, adapterFor(backup.kind));
+    recordFallback(provider, backup, why);
+    return value;
   } catch (err) {
-    const reason = describeCallError(err);
-    const backup = await fallbackConfig();
-    if (!backup) throw err;
-    try {
-      const value = await run(backup, adapterFor(backup.kind));
-      recordFallback(primary.kind, backup, reason);
-      return value;
-    } catch (backupErr) {
-      throw new Error(
-        `${reason} — and the ${backup.kind} fallback (${backup.model}) also failed: ${describeCallError(backupErr)}`,
-      );
-    }
+    alertStopped(provider, why, { kind: backup.kind, reason: describeCallError(err) });
+    throw backupFailed(why, backup, err);
   }
 }
 
@@ -286,7 +329,8 @@ export async function listModels(provider: AIProviderKind): Promise<ModelInfo[]>
  * `modelOverride` matters for the standby: resolveConfig only carries a model
  * for the *active* provider, so without it a backup test would quietly probe
  * that provider's newest model rather than the one failover would actually
- * reach for — and report a pass for a model you never chose.
+ * reach for — and report a pass for a model you never chose. An empty one is
+ * "Auto": the newest, not the one saved before.
  */
 export async function testProvider(
   provider: AIProviderKind,
@@ -296,7 +340,7 @@ export async function testProvider(
     const cfg = resolveConfig(provider);
     if (!configReady(cfg)) return { ok: false, message: NOT_CONFIGURED };
 
-    let model = modelOverride?.trim() || cfg.model;
+    let model = modelOverride === undefined ? cfg.model : modelOverride.trim();
     if (!model) {
       const models = await adapterFor(cfg.kind).models(cfg);
       model = models[0]?.id ?? "";
@@ -329,26 +373,5 @@ export async function testProvider(
     return { ok: true, message: `${model} responded` };
   } catch (err) {
     return { ok: false, message: describeCallError(err) };
-  }
-}
-
-/** Picks the newest sensible model when none is set. Never throws. */
-export async function autoPickModelIfNeeded(): Promise<void> {
-  try {
-    const ai = settingsRepo.getApp().ai;
-    const cfg = resolveConfig(ai.provider);
-    if (!configReady(cfg)) return;
-    const current = ai.provider === "custom" ? ai.customModel.trim() : ai.model.trim();
-    if (current) return;
-    const models = await adapterFor(cfg.kind).models(cfg);
-    const first = models[0];
-    if (!first) return;
-    settingsRepo.updateApp(
-      ai.provider === "custom"
-        ? { ai: { customModel: first.id, model: first.id } }
-        : { ai: { model: first.id } }
-    );
-  } catch {
-    // best effort — settings PATCH and scheduler ticks must not fail on this
   }
 }

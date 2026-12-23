@@ -1,89 +1,78 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useCallback, useDeferredValue, useRef, useState } from "react";
 import useSWR from "swr";
-import { AnimatePresence } from "framer-motion";
 import { fetcher, keys, notesApi } from "@/lib/api";
-import type { Note } from "@/lib/types";
+import type { ChecklistItem, Note } from "@/lib/types";
+import { newNote, noteMatches, withItemDone } from "@/lib/noteDraft";
 import { Page } from "@/components/shell/Page";
-import { EmptyState, SectionLabel } from "@/components/ui/Misc";
+import { EmptyState, LoadFailed, SectionLabel } from "@/components/ui/Misc";
 import { Input } from "@/components/ui/Field";
+import { Presence } from "@/components/ui/Presence";
 import { useToast } from "@/components/ui/Toast";
 import { IconArchive, IconCheck, IconPlus, IconSearch } from "@/components/ui/icons";
 import { NoteCard } from "@/components/notes/NoteCard";
 import { NoteEditor } from "@/components/notes/NoteEditor";
 
-/** The notes list key; archived notes are a separate list so they can be restored. */
-function notesKey(q: string, archived: boolean): string {
-  const key = keys.notes(q || undefined);
-  return archived ? `${key}${key.includes("?") ? "&" : "?"}archived=1` : key;
-}
-
-const isBlank = (note: Note) => !note.title && !note.content && !(note.items ?? []).length;
+const COLUMNS = "columns-2 gap-3 sm:columns-3 lg:columns-4";
 
 export default function NotesPage() {
   const toast = useToast();
   const [search, setSearch] = useState("");
-  const [q, setQ] = useState("");
+  const query = useDeferredValue(search);
   const [active, setActive] = useState<Note | null>(null);
-  const [creating, setCreating] = useState(false);
+  // Archived notes are a separate list, so they can be restored.
   const [showArchived, setShowArchived] = useState(false);
 
-  useEffect(() => {
-    const t = window.setTimeout(() => setQ(search.trim()), 250);
-    return () => window.clearTimeout(t);
-  }, [search]);
+  const { data, isLoading, mutate } = useSWR<{ notes: Note[] }>(keys.notes(showArchived), fetcher);
+  const notes = data?.notes ?? [];
+  const found = new Set(notes.filter((n) => noteMatches(n, query)));
 
-  const { data, isLoading, mutate } = useSWR<{ notes: Note[] }>(notesKey(q, showArchived), fetcher);
+  const create = (kind: Note["kind"]) => {
+    setShowArchived(false);
+    setActive(newNote(kind));
+  };
 
-  const notes = useMemo(
-    () => (data?.notes ?? []).filter((n) => n.archived === showArchived),
-    [data, showArchived],
+  const ticking = useRef(0);
+  const tick = useCallback(
+    async (note: Note, item: ChecklistItem) => {
+      const show = (done: boolean) =>
+        void mutate(
+          (d) => d && { notes: d.notes.map((n) => (n.id === note.id ? withItemDone(n, item.id, done) : n)) },
+          { revalidate: false },
+        );
+      show(!item.done);
+      ticking.current += 1;
+      try {
+        await notesApi.tick(note.id, { id: item.id, done: !item.done });
+      } catch (err) {
+        show(item.done);
+        toast.error(err instanceof Error ? err.message : "Could not save that tick");
+      } finally {
+        // Showing a tick drops a refresh that was on its way, so it is asked
+        // for again, once the last of a row of ticks is in.
+        ticking.current -= 1;
+        if (!ticking.current) void mutate();
+      }
+    },
+    [mutate, toast],
+  );
+
+  // Hidden rather than taken out while searching, so no card is drawn again.
+  const cards = (list: Note[]) => (
+    <div className={COLUMNS}>
+      <Presence>
+        {list.map((note) => (
+          <div key={note.id} hidden={!found.has(note)} className="mb-3 break-inside-avoid">
+            <NoteCard note={note} onOpen={setActive} onTick={tick} />
+          </div>
+        ))}
+      </Presence>
+    </div>
   );
   const pinned = notes.filter((n) => n.pinned);
   const rest = notes.filter((n) => !n.pinned);
-
-  const createNote = async (kind: Note["kind"]) => {
-    if (creating) return;
-    setCreating(true);
-    try {
-      const { note } = await notesApi.create({
-        kind,
-        title: "",
-        content: "",
-        items: [],
-        color: null,
-        pinned: false,
-      });
-      // A new note belongs to the live list, so leave the archive to show it.
-      if (showArchived) setShowArchived(false);
-      else await mutate();
-      setActive(note);
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not create note");
-    } finally {
-      setCreating(false);
-    }
-  };
-
-  const closeEditor = async (saved: Note | null) => {
-    const note = active;
-    setActive(null);
-    // Discard notes that were opened and left completely empty. `saved` is the
-    // editor's last confirmed copy (null when the save state is unknown); the
-    // server's copy is checked too, by id so the search can't hide it, in case
-    // another device filled the note in meanwhile.
-    if (note && isBlank(note) && saved && !saved.archived && isBlank(saved)) {
-      const fresh = await fetcher<{ note: Note }>(`/api/notes/${saved.id}`).then(
-        (res) => res.note,
-        () => null,
-      );
-      if (fresh && !fresh.archived && isBlank(fresh)) {
-        await notesApi.remove(fresh.id).catch(() => undefined);
-      }
-    }
-    await mutate();
-  };
+  const anyPinned = pinned.some((n) => found.has(n));
 
   return (
     <Page width="wide">
@@ -116,7 +105,7 @@ export default function NotesPage() {
           <div className="flex shrink-0 overflow-hidden rounded-2xl border border-stroke">
             <button
               type="button"
-              onClick={() => createNote("note")}
+              onClick={() => create("note")}
               className="flex min-h-[44px] items-center gap-1.5 bg-elev px-3 text-[13.5px] font-medium text-ink transition-colors hover:bg-sunken"
             >
               <IconPlus className="h-4 w-4 text-accent" />
@@ -124,7 +113,7 @@ export default function NotesPage() {
             </button>
             <button
               type="button"
-              onClick={() => createNote("checklist")}
+              onClick={() => create("checklist")}
               className="flex min-h-[44px] items-center gap-1.5 border-l border-stroke bg-elev px-3 text-[13.5px] font-medium text-ink transition-colors hover:bg-sunken"
             >
               <IconCheck className="h-4 w-4 text-accent" />
@@ -135,48 +124,42 @@ export default function NotesPage() {
       </div>
 
       {isLoading ? (
-        <div className="columns-2 gap-3 sm:columns-3 lg:columns-4">
+        <div className={COLUMNS}>
           {[112, 168, 88, 140, 120, 96].map((h, i) => (
             <div key={i} className="skeleton mb-3 break-inside-avoid rounded-2xl" style={{ height: h }} />
           ))}
         </div>
-      ) : notes.length === 0 ? (
-        <EmptyState
-          emoji={showArchived ? "🗄️" : "📝"}
-          title={q ? "No notes match that" : showArchived ? "No archived notes" : "Nothing jotted down yet"}
-          message={
-            q
-              ? "Try a different word."
-              : showArchived
-                ? "Notes you archive wait here until you restore them."
-                : "Notes and checklists live here — groceries, ideas, half-formed thoughts."
-          }
-        />
+      ) : !data ? (
+        <LoadFailed what="your notes" onRetry={() => void mutate()} />
       ) : (
         <>
+          {found.size === 0 ? (
+            <EmptyState
+              emoji={showArchived ? "🗄️" : "📝"}
+              title={
+                notes.length ? "No notes match that" : showArchived ? "No archived notes" : "Nothing jotted down yet"
+              }
+              message={
+                notes.length
+                  ? "Try a different word."
+                  : showArchived
+                    ? "Notes you archive wait here until you restore them."
+                    : "Notes and checklists live here — groceries, ideas, half-formed thoughts."
+              }
+            />
+          ) : null}
+
           {pinned.length ? (
-            <section className="mb-5">
+            <section hidden={!anyPinned} className="mb-5">
               <SectionLabel>Pinned</SectionLabel>
-              <div className="columns-2 gap-3 sm:columns-3 lg:columns-4">
-                <AnimatePresence initial={false}>
-                  {pinned.map((note) => (
-                    <NoteCard key={note.id} note={note} onOpen={setActive} onChanged={() => void mutate()} />
-                  ))}
-                </AnimatePresence>
-              </div>
+              {cards(pinned)}
             </section>
           ) : null}
 
           {rest.length ? (
             <section>
-              {pinned.length ? <SectionLabel>Others</SectionLabel> : null}
-              <div className="columns-2 gap-3 sm:columns-3 lg:columns-4">
-                <AnimatePresence initial={false}>
-                  {rest.map((note) => (
-                    <NoteCard key={note.id} note={note} onOpen={setActive} onChanged={() => void mutate()} />
-                  ))}
-                </AnimatePresence>
-              </div>
+              {anyPinned && rest.some((n) => found.has(n)) ? <SectionLabel>Others</SectionLabel> : null}
+              {cards(rest)}
             </section>
           ) : null}
         </>
@@ -184,9 +167,10 @@ export default function NotesPage() {
 
       <NoteEditor
         note={active}
-        open={!!active}
-        onClose={closeEditor}
-        onChanged={() => void mutate()}
+        onClose={(changed) => {
+          setActive(null);
+          if (changed) void mutate();
+        }}
       />
     </Page>
   );

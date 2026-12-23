@@ -5,7 +5,7 @@
  */
 import { NextResponse } from "next/server";
 import { z } from "zod";
-import { endSessions, hashPin, requireOwner } from "@/lib/auth";
+import { endSessions, hashPin, requireOwner, verifyPin } from "@/lib/auth";
 import { pushRepo, settingsRepo } from "@/lib/db/repos";
 
 export const dynamic = "force-dynamic";
@@ -27,20 +27,17 @@ export async function POST(req: Request) {
   }
 
   const owner = settingsRepo.getApp().pinHash;
-  if (parsed.data.pin !== null && owner) {
-    const { verifyPin } = await import("@/lib/auth");
-    if (verifyPin(parsed.data.pin, owner)) {
-      return NextResponse.json(
-        { error: "That's your own PIN — pick a different one for your partner" },
-        { status: 400 },
-      );
-    }
+  if (parsed.data.pin !== null && owner && verifyPin(parsed.data.pin, owner)) {
+    return NextResponse.json(
+      { error: "That's your own PIN — pick a different one for your partner" },
+      { status: 400 },
+    );
   }
 
   settingsRepo.updateApp({
     joint: { partnerPinHash: parsed.data.pin === null ? "" : hashPin(parsed.data.pin) },
   });
-  // Signing her sessions out also stops pushes to the devices they signed up;
+  // Signing their sessions out also stops pushes to the devices they signed up;
   // turning access off stops every partner push, however it was registered.
   endSessions("partner");
   if (parsed.data.pin === null) pushRepo.removeRole("partner");

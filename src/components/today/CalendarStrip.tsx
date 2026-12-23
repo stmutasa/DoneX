@@ -1,18 +1,36 @@
 "use client";
 
+import Link from "next/link";
 import useSWR from "swr";
 import { fetcher, keys } from "@/lib/api";
 import type { CalendarEvent } from "@/lib/types";
-import { timeLabel } from "@/lib/format";
+import { awayOffset, timeLabel } from "@/lib/format";
+import { useKeptAnswer } from "@/hooks/useKeptAnswer";
 import { IconCalendar } from "@/components/ui/icons";
 
 export function CalendarStrip() {
-  const { data } = useSWR<{ events: CalendarEvent[]; connected: boolean }>(
-    keys.calendarToday(),
+  const key = keys.calendarToday(awayOffset());
+  const { data: live } = useSWR<{ events: CalendarEvent[]; connected: boolean; expired: boolean }>(
+    key,
     fetcher,
     { refreshInterval: 300_000 },
   );
+  const data = useKeptAnswer(key, live);
 
+  if (data?.expired) {
+    return (
+      <Link
+        href="/settings/google"
+        className="flex items-center gap-2 rounded-2xl border border-stroke bg-elev px-4 py-3 text-[13px] leading-snug text-muted"
+      >
+        <IconCalendar className="h-4 w-4 shrink-0 text-warn" />
+        <span>
+          Your Google calendar isn’t connected any more.{" "}
+          <span className="font-medium text-accent">Reconnect</span>
+        </span>
+      </Link>
+    );
+  }
   if (!data?.connected || !data.events.length) return null;
 
   return (

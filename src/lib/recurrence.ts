@@ -1,6 +1,7 @@
 import { TZDate } from "@date-fns/tz";
 import { addDays, addMonths, addYears, getDate, lastDayOfMonth, setDate } from "date-fns";
 import type { RecurrenceRule } from "@/lib/types";
+import { addDaysToDateKey, clamp, dayOfMonthKey, weekdayOfKey } from "@/lib/utils";
 
 /**
  * Compute the next occurrence after `from`, evaluated as wall-clock time in
@@ -8,7 +9,8 @@ import type { RecurrenceRule } from "@/lib/types";
  * preserved from `from`.
  */
 export function nextOccurrence(rule: RecurrenceRule, from: Date, tz: string): Date {
-  const interval = Math.max(1, Math.round(rule.interval ?? 1));
+  // Far enough for anyone, and no "every 9999999 weeks" runs past the last date there is.
+  const interval = clamp(Math.round(rule.interval ?? 1), 1, 999);
   const start = new TZDate(from, tz);
 
   switch (rule.freq) {
@@ -62,6 +64,34 @@ export function anchorRule(rule: RecurrenceRule, from: Date, tz: string): Recurr
   return rule;
 }
 
+/** Whether the rule can land on `at`'s day. One that names no days can land on any. */
+export function landsOn(rule: RecurrenceRule, at: Date, tz: string): boolean {
+  const day = new TZDate(at, tz);
+  if (rule.freq === "weekly") return !rule.byWeekday?.length || rule.byWeekday.includes(day.getDay());
+  if (rule.freq === "monthly") return !rule.byMonthDay || getDate(onDay(day, rule.byMonthDay)) === getDate(day);
+  return true;
+}
+
+/**
+ * The first day on or after `fromKey` ("YYYY-MM-DD") that the rule lands on.
+ * A repeat needs a first date to roll forward from, and "every friday" must
+ * not start on the Tuesday it was typed.
+ */
+export function firstOccurrenceKey(rule: RecurrenceRule, fromKey: string): string {
+  if (rule.freq === "weekly" && rule.byWeekday?.length) {
+    for (let i = 0; i < 7; i++) {
+      const key = addDaysToDateKey(fromKey, i);
+      if (rule.byWeekday.includes(weekdayOfKey(key))) return key;
+    }
+  }
+  if (rule.freq === "monthly" && rule.byMonthDay) {
+    const [y, m] = fromKey.split("-").map(Number);
+    const key = dayOfMonthKey(y, m, rule.byMonthDay);
+    return key >= fromKey ? key : dayOfMonthKey(y, m + 1, rule.byMonthDay);
+  }
+  return fromKey;
+}
+
 /** The anchor day in `next`'s month, clamped to the month's length. */
 function onDay(next: TZDate, wantDay: number): TZDate {
   return setDate(next, Math.min(wantDay, getDate(lastDayOfMonth(next))));
@@ -87,26 +117,4 @@ function yearlyDay(rule: RecurrenceRule, start: TZDate): number {
  */
 function weekStartDay(d: TZDate): number {
   return Date.UTC(d.getFullYear(), d.getMonth(), d.getDate()) / 86400_000 - d.getDay();
-}
-
-export function describeRecurrence(rule: RecurrenceRule | null): string {
-  if (!rule) return "";
-  const n = Math.max(1, Math.round(rule.interval ?? 1));
-  const every = (unit: string) => (n === 1 ? `Every ${unit}` : `Every ${n} ${unit}s`);
-  switch (rule.freq) {
-    case "daily":
-      return every("day");
-    case "weekly": {
-      const names = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
-      const days = (rule.byWeekday ?? []).map((d) => names[d]).join(", ");
-      return days ? `${every("week")} on ${days}` : every("week");
-    }
-    case "monthly": {
-      // Three months is a quarter, and people say quarterly.
-      const base = n === 3 ? "Quarterly" : every("month");
-      return rule.byMonthDay ? `${base} on day ${rule.byMonthDay}` : base;
-    }
-    case "yearly":
-      return every("year");
-  }
 }

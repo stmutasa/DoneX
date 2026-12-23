@@ -8,9 +8,9 @@ const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "donex-oauth-"));
 process.env.DATA_DIR = DIR;
 
 const { googleRepo, settingsRepo } = await import("@/lib/db/repos");
-const { exchangeCode, getAccessToken, googleFetch, GOOGLE_EXPIRED, GOOGLE_NOT_CONNECTED } = await import(
-  "@/lib/google/oauth"
-);
+const { exchangeCode, getAccessToken, googleExpired, googleFetch, GOOGLE_EXPIRED, GOOGLE_NOT_CONNECTED, KV_EXPIRED } =
+  await import("@/lib/google/oauth");
+const { ownerEvents, partnerEvents } = await import("@/lib/jointFeeds");
 
 const PAST = new Date(Date.now() - 60_000).toISOString();
 const FUTURE = new Date(Date.now() + 3_600_000).toISOString();
@@ -88,6 +88,29 @@ describe("token refresh", () => {
     tokenEndpoint({ error: "invalid_grant" }, () => {}, 400);
     await expect(getAccessToken()).rejects.toThrow(GOOGLE_EXPIRED);
     expect(googleRepo.get()).toBeNull();
+  });
+
+  it("remembers that Google ended it, so a missing calendar isn't shown as a free week", async () => {
+    const calendar = () => ownerEvents(settingsRepo.getApp().joint, { fromIso: PAST, toIso: FUTURE });
+    googleRepo.clear();
+    settingsRepo.setKV(KV_EXPIRED, "");
+    expect(googleExpired()).toBe(false); // never connected, or disconnected on purpose
+    expect(await calendar()).toEqual({ events: [], source: "none", warning: null });
+
+    // Said on the very call that finds out, not from the next one on.
+    googleRepo.save(original);
+    tokenEndpoint({ error: "invalid_grant" }, () => {}, 400);
+    expect((await calendar()).warning).toMatch(/needs reconnecting \(Settings/);
+    expect(googleExpired()).toBe(true);
+    expect((await calendar()).warning).toMatch(/needs reconnecting \(Settings/);
+
+    googleRepo.save(original);
+    const shared = { ...settingsRepo.getApp().joint, partnerIcsUrl: "", partnerGoogleId: "them@example.com" };
+    expect((await partnerEvents(shared, { fromIso: PAST, toIso: FUTURE })).warning).toMatch(/isn't connected \(Settings/);
+
+    tokenEndpoint({ access_token: "a", refresh_token: "r", expires_in: 3600 }, () => {});
+    await exchangeCode("code", new Request("https://donex.test/api/google/callback"));
+    expect(googleExpired()).toBe(false);
   });
 
   it("keeps a reconnect when the old refresh token comes back invalid_grant", async () => {

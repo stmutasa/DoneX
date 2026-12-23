@@ -1,38 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { selectGeminiModels, GEMINI_ARGON_ID } from "@/lib/ai/openai";
-import type { AISettings } from "@/lib/types";
 
 vi.mock("@/lib/db/repos", () => ({ settingsRepo: { getApp: () => ({ ai: {} }) } }));
 const { keyFor, KEY_ENV } = await import("@/lib/ai/provider");
-
-const ai = (over: Partial<AISettings> = {}) =>
-  ({ openaiKey: "", anthropicKey: "", customKey: "", ...over }) as AISettings;
 
 afterEach(() => {
   for (const v of Object.values(KEY_ENV)) delete process.env[v];
 });
 
 describe("keyFor — keys come from Railway", () => {
-  it("reads the provider's own variable", () => {
+  it("reads the provider's own variable, and nothing when it isn't set", () => {
     process.env.OPENAI_API_KEY = "sk-from-railway";
-    expect(keyFor("openai", ai())).toEqual({ key: "sk-from-railway", source: "env", storedCopy: false });
-  });
-
-  it("prefers Railway over a copy the app stored, and says the copy exists", () => {
-    process.env.ANTHROPIC_API_KEY = "sk-ant-railway";
-    expect(keyFor("anthropic", ai({ anthropicKey: "sk-ant-old" }))).toEqual({
-      key: "sk-ant-railway",
-      source: "env",
-      storedCopy: true,
-    });
-  });
-
-  it("never uses a key stored in the app, but still reports it so it can be deleted", () => {
-    expect(keyFor("openai", ai({ openaiKey: "sk-old" }))).toEqual({ key: "", source: "none", storedCopy: true });
-  });
-
-  it("says plainly when there is none", () => {
-    expect(keyFor("gemini", ai())).toEqual({ key: "", source: "none", storedCopy: false });
+    expect(keyFor("openai")).toBe("sk-from-railway");
+    expect(keyFor("gemini")).toBe("");
   });
 
   it("names a variable for every provider", () => {
@@ -46,7 +26,7 @@ describe("keyFor — keys come from Railway", () => {
 
   it("ignores a variable that is only whitespace", () => {
     process.env.GEMINI_API_KEY = "   ";
-    expect(keyFor("gemini", ai()).source).toBe("none");
+    expect(keyFor("gemini")).toBe("");
   });
 });
 

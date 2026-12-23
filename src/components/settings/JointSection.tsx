@@ -5,7 +5,9 @@ import Link from "next/link";
 import { authApi, jointApi, type CalendarTestResult } from "@/lib/api";
 import { JOINT_COLOR_IDS, hueVar, normalizeJointColor, type JointColorId } from "@/lib/jointColors";
 import { normalizeTime } from "@/lib/jointDigest";
+import type { SessionRole } from "@/lib/types";
 import { cn } from "@/lib/utils";
+import { useMe } from "@/hooks/useMe";
 import { Button } from "@/components/ui/Button";
 import { Input, SwitchRow } from "@/components/ui/Field";
 import { useConfirm } from "@/components/ui/Confirm";
@@ -13,49 +15,35 @@ import { useToast } from "@/components/ui/Toast";
 import { Segmented } from "@/components/ui/Segmented";
 import { IconCheck } from "@/components/ui/icons";
 import { DraftTimeInput } from "@/components/joint/DraftTimeInput";
-import { Divider, SettingsCard, useSettingsPatch, type SectionProps } from "./common";
+import { Divider, SavedInput, SettingsCard, useSettingsPatch, type SectionProps } from "./common";
 
 type PartnerCalKind = "shared" | "icloud" | "google";
 
 /**
  * The shared list: names for the two of you, the partner PIN that opens the
- * joint tab (and nothing else) on the other phone, and how her calendar
+ * joint tab (and nothing else) on the other phone, and how their calendar
  * reaches the joint view.
  */
 export function JointSection({ settings, mutate }: SectionProps) {
   const patch = useSettingsPatch(mutate);
   const confirm = useConfirm();
   const toast = useToast();
-  const [ownerName, setOwnerName] = useState(settings.joint.ownerName);
-  const [partnerName, setPartnerName] = useState(settings.joint.partnerName);
   const [pinOpen, setPinOpen] = useState(false);
   const [pin, setPin] = useState("");
   const [saving, setSaving] = useState(false);
-  const [ownerIcs, setOwnerIcs] = useState("");
-  const [partnerIcs, setPartnerIcs] = useState("");
   const [partnerCalKind, setPartnerCalKind] = useState<PartnerCalKind>(
     settings.joint.partnerGoogleId ? "shared" : settings.joint.partnerIcsSet ? "icloud" : "shared",
   );
-  const [partnerGoogleId, setPartnerGoogleId] = useState(settings.joint.partnerGoogleId);
   const [testing, setTesting] = useState<"owner" | "partner" | null>(null);
   const [testResult, setTestResult] = useState<(CalendarTestResult & { side: string }) | null>(null);
-  const [ownerColor, setOwnerColor] = useState<JointColorId>(
-    normalizeJointColor(settings.joint.ownerColor, "blue"),
-  );
-  const [partnerColor, setPartnerColor] = useState<JointColorId>(
-    normalizeJointColor(settings.joint.partnerColor, "pink"),
-  );
+  /** A colour just tapped, shown until the save says what the server kept. */
+  const [picking, setPicking] = useState<Partial<Record<SessionRole, JointColorId>>>({});
 
   const enabled = settings.joint.partnerPinSet;
   const pinValid = /^\d{4,8}$/.test(pin);
 
-  const saveNames = () =>
-    void patch(
-      { joint: { ownerName: ownerName.trim(), partnerName: partnerName.trim() } },
-      "Names saved",
-    );
-
-  const partnerLabel = partnerName.trim() || settings.joint.partnerName || "your partner";
+  const partnerLabel = settings.joint.partnerName || "your partner";
+  const alerts = useMe()?.theirAlerts;
 
   const runTest = async (side: "owner" | "partner") => {
     setTesting(side);
@@ -70,13 +58,10 @@ export function JointSection({ settings, mutate }: SectionProps) {
     }
   };
 
-  const pickOwnerColor = (id: JointColorId) => {
-    setOwnerColor(id);
-    void patch({ joint: { ownerColor: id } }, "Color saved");
-  };
-  const pickPartnerColor = (id: JointColorId) => {
-    setPartnerColor(id);
-    void patch({ joint: { partnerColor: id } }, "Color saved");
+  const pickColor = async (who: SessionRole, id: JointColorId) => {
+    setPicking((p) => ({ ...p, [who]: id }));
+    await patch({ joint: { [`${who}Color`]: id } }, "Color saved");
+    setPicking((p) => (p[who] === id ? { ...p, [who]: undefined } : p));
   };
 
   const savePin = async () => {
@@ -120,31 +105,35 @@ export function JointSection({ settings, mutate }: SectionProps) {
       description="A second PIN that opens ONLY the joint tab — nothing else of yours."
     >
       <div className="grid grid-cols-2 gap-2">
-        <Input
+        <SavedInput
           label="Your name"
-          value={ownerName}
+          value={settings.joint.ownerName}
           placeholder="Me"
-          onChange={(e) => setOwnerName(e.target.value.slice(0, 30))}
-          onBlur={saveNames}
+          maxLength={30}
+          onSave={(ownerName) => patch({ joint: { ownerName } }, "Name saved")}
         />
-        <Input
+        <SavedInput
           label="Partner's name"
-          value={partnerName}
+          value={settings.joint.partnerName}
           placeholder="Partner"
-          onChange={(e) => setPartnerName(e.target.value.slice(0, 30))}
-          onBlur={saveNames}
+          maxLength={30}
+          onSave={(partnerName) => patch({ joint: { partnerName } }, "Name saved")}
         />
       </div>
 
       <div className="space-y-3">
-        <ColorRow label="Your color" value={ownerColor} onPick={pickOwnerColor} />
         <ColorRow
-          label={`${partnerName.trim() || "Partner"}'s color`}
-          value={partnerColor}
-          onPick={pickPartnerColor}
+          label="Your color"
+          value={picking.owner ?? normalizeJointColor(settings.joint.ownerColor, "blue")}
+          onPick={(id) => void pickColor("owner", id)}
+        />
+        <ColorRow
+          label={`${settings.joint.partnerName || "Partner"}'s color`}
+          value={picking.partner ?? normalizeJointColor(settings.joint.partnerColor, "pink")}
+          onPick={(id) => void pickColor("partner", id)}
         />
         <p className="text-[12px] leading-snug text-faint">
-          These tint the joint calendar and the “who added it” chips — for both of you.
+          These tint the joint calendar and each task’s “For …” chip, on both your screens.
         </p>
       </div>
 
@@ -191,6 +180,16 @@ export function JointSection({ settings, mutate }: SectionProps) {
             </Link>{" "}
             and can see nothing else.
           </p>
+          {alerts ? (
+            <p className={cn("text-[12px] leading-snug", alerts.on && !alerts.missed ? "text-faint" : "text-warn")}>
+              Alerts to {partnerLabel}:{" "}
+              {!alerts.on
+                ? "no device is signed up. Open DoneX there from its Home Screen icon and tap “Turn on alerts” at the bottom."
+                : alerts.missed
+                  ? `the last one didn’t get through (${alerts.missed}).`
+                  : "on."}
+            </p>
+          ) : null}
 
           <Divider />
 
@@ -199,8 +198,8 @@ export function JointSection({ settings, mutate }: SectionProps) {
             <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
               The Ours tab merges both calendars. Yours uses your Google connection
               automatically{settings.joint.ownerIcsSet ? " (overridden by the link below)" : ""}.
-              For {partnerLabel}, pick how their calendar reaches DoneX — none of these
-              make a calendar public.
+              For {partnerLabel}, pick how their calendar reaches DoneX. Anyone who has one of the
+              links can read that calendar, so paste it nowhere else.
             </p>
             <div className="mt-3 space-y-3">
               <Segmented
@@ -216,75 +215,52 @@ export function JointSection({ settings, mutate }: SectionProps) {
               />
               <p className="text-[12px] leading-snug text-faint">
                 {partnerCalKind === "shared"
-                  ? `Best option, and nothing gets published. On her phone: Google Calendar → ☰ → Settings → her calendar → Share with specific people → add your Google address with “See all event details”. Then put that same address of hers below — DoneX reads her calendar through your own Google connection, and she can un-share any time.`
+                  ? `Best option, and nothing gets published. On their phone: Google Calendar → ☰ → Settings → their calendar → Share with specific people → add your Google address with “See all event details”. Then put their address below — DoneX reads their calendar through your own Google connection, and they can un-share any time.`
                   : partnerCalKind === "icloud"
-                    ? "On her iPhone: Calendar app → Calendars → ⓘ next to her calendar → Public Calendar → Share Link → copy, then paste it below."
-                    : "On a computer at calendar.google.com: Settings → her calendar → Integrate calendar → copy the “Secret address in iCal format” (the private one, NOT the public address), then paste it below."}
+                    ? "On their iPhone: Calendar app → Calendars → ⓘ next to their calendar → Public Calendar → Share Link → copy, then paste it below."
+                    : "On a computer at calendar.google.com: Settings → their calendar → Integrate calendar → copy the “Secret address in iCal format” (the private one, NOT the public address), then paste it below."}
               </p>
 
               {partnerCalKind === "shared" ? (
-                <Input
+                <SavedInput
+                  key="address"
                   label={`${partnerLabel}'s Google address`}
-                  placeholder="her.name@gmail.com"
+                  placeholder="name@gmail.com"
                   inputMode="email"
                   autoCapitalize="none"
-                  value={partnerGoogleId}
-                  onChange={(e) => setPartnerGoogleId(e.target.value.trim())}
-                  onBlur={async () => {
-                    const v = partnerGoogleId.trim();
-                    if (v === settings.joint.partnerGoogleId) return;
-                    if (!v) {
-                      // An emptied field means stop reading her calendar.
-                      void patch({ joint: { partnerGoogleId: "__clear__" } }, "Address removed");
-                      return;
-                    }
-                    // A pasted link would otherwise keep winning over the address.
-                    const ok = await patch(
-                      { joint: { partnerGoogleId: v, partnerIcsUrl: "__clear__" } },
-                      "Saved — now tap Test",
-                    );
-                    // The link is gone on the server, so a stale draft mustn't re-save it.
-                    if (ok) setPartnerIcs("");
-                  }}
+                  value={settings.joint.partnerGoogleId}
+                  // An emptied field means stop reading their calendar. An address
+                  // replaces a pasted link, which would otherwise keep winning.
+                  onSave={(v) =>
+                    v
+                      ? patch({ joint: { partnerGoogleId: v, partnerIcsUrl: "__clear__" } }, "Saved — now tap Test")
+                      : patch({ joint: { partnerGoogleId: "__clear__" } }, "Address removed")
+                  }
                 />
               ) : (
-                <Input
+                <SavedInput
+                  key="link"
                   label={`${partnerLabel}'s calendar link`}
                   placeholder={
                     settings.joint.partnerIcsSet ? "Saved — paste to replace" : "webcal://… or https://…ics"
                   }
-                  value={partnerIcs}
-                  onChange={(e) => setPartnerIcs(e.target.value)}
-                  onBlur={async () => {
-                    const v = partnerIcs.trim();
-                    if (!v) return;
-                    const ok = await patch(
-                      { joint: { partnerIcsUrl: v, partnerGoogleId: "__clear__" } },
-                      "Saved — now tap Test",
-                    );
-                    // The address is gone on the server, so a stale draft mustn't re-save it.
-                    if (ok) {
-                      setPartnerIcs("");
-                      setPartnerGoogleId("");
-                    }
-                  }}
+                  value=""
+                  onSave={(v) =>
+                    patch({ joint: { partnerIcsUrl: v, partnerGoogleId: "__clear__" } }, "Saved — now tap Test")
+                  }
                 />
               )}
               {partnerCalKind !== "shared" && settings.joint.partnerIcsSet ? (
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={async () => {
-                    if (await patch({ joint: { partnerIcsUrl: "__clear__" } }, "Link removed")) {
-                      setPartnerIcs("");
-                    }
-                  }}
+                  onClick={() => void patch({ joint: { partnerIcsUrl: "__clear__" } }, "Link removed")}
                 >
                   Remove {partnerLabel}&apos;s link
                 </Button>
               ) : null}
 
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <Button size="sm" loading={testing === "partner"} onClick={() => void runTest("partner")}>
                   Test {partnerLabel}&apos;s calendar
                 </Button>
@@ -303,27 +279,17 @@ export function JointSection({ settings, mutate }: SectionProps) {
                 </p>
               ) : null}
 
-              <Input
+              <SavedInput
                 label="Your calendar link (optional)"
                 placeholder={settings.joint.ownerIcsSet ? "Saved — paste to replace" : "Leave empty to use Google"}
-                value={ownerIcs}
-                onChange={(e) => setOwnerIcs(e.target.value)}
-                onBlur={async () => {
-                  const v = ownerIcs.trim();
-                  if (v && (await patch({ joint: { ownerIcsUrl: v } }, "Your calendar link saved"))) {
-                    setOwnerIcs("");
-                  }
-                }}
+                value=""
+                onSave={(v) => patch({ joint: { ownerIcsUrl: v } }, "Your calendar link saved")}
               />
               {settings.joint.ownerIcsSet ? (
                 <Button
                   size="sm"
                   variant="ghost"
-                  onClick={async () => {
-                    if (await patch({ joint: { ownerIcsUrl: "__clear__" } }, "Back to your Google calendar")) {
-                      setOwnerIcs("");
-                    }
-                  }}
+                  onClick={() => void patch({ joint: { ownerIcsUrl: "__clear__" } }, "Back to your Google calendar")}
                 >
                   Remove your link and use Google
                 </Button>
@@ -338,7 +304,7 @@ export function JointSection({ settings, mutate }: SectionProps) {
             <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
               A short AI summary of the shared list each morning except Sunday. Each of you
               gets your own — what’s tagged for you plus anything unclaimed, never the other
-              person’s tasks. {partnerLabel} can also change her own time from the Ours tab.
+              person’s tasks. {partnerLabel} can also change their own time from the Ours tab.
             </p>
             <div className="mt-3 space-y-3">
               <DigestControls

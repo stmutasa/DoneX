@@ -8,11 +8,25 @@
  * being handed their list. Pure and client-safe.
  */
 import type { CalendarEvent, SessionRole, Task } from "@/lib/types";
-import { slotOpen } from "@/lib/jointDigest";
+import { cappedLines, slotOpen } from "@/lib/jointDigest";
 import { isOverdueIn, runtimeZone, timeIn } from "@/lib/tzLabels";
-import { isoFromLocal, localDateKey } from "@/lib/utils";
+import { addDaysToDateKey, isoFromLocal, localDateKey } from "@/lib/utils";
+
+/** An event and whose calendar it is on; "both" when it is on each of them. */
+export type WeekEvent = CalendarEvent & { who?: SessionRole | "both" };
+
+/** What the calendars hold for the week. */
+export interface WeekCalendar {
+  events: WeekEvent[];
+  /** whose calendar couldn't be read, so its events are missing here */
+  unread: SessionRole[];
+  /** the Monday it starts on */
+  weekOf: string;
+}
 
 export interface WeekAheadContext {
+  /** the person being written to */
+  role: SessionRole;
   /** tagged for the person being written to */
   mine: Task[];
   /** on the shared list, claimed by neither */
@@ -22,21 +36,23 @@ export interface WeekAheadContext {
   /** anything already late, out of the two lists above */
   overdueCount: number;
   /** both calendars for the week, in time order */
-  events: CalendarEvent[];
+  events: WeekEvent[];
+  unread: SessionRole[];
   /** the user's zone, which the dates in contextLines are written in */
-  tz?: string;
+  tz: string;
 }
 
 /** Open joint tasks that concern this person, plus the other's workload. */
 export function weekAheadContext(args: {
   tasks: Task[];
-  events: CalendarEvent[];
+  events: WeekEvent[];
+  unread?: SessionRole[];
   role: SessionRole;
   /** settings.tz: the server's own clock is UTC */
   tz?: string;
   now?: Date;
 }): WeekAheadContext {
-  const { tasks, events, role, tz = runtimeZone(), now = new Date() } = args;
+  const { tasks, events, unread = [], role, tz = runtimeZone(), now = new Date() } = args;
   const other: SessionRole = role === "owner" ? "partner" : "owner";
 
   // In time order by instant: timed starts are UTC or offset strings, and an
@@ -53,6 +69,8 @@ export function weekAheadContext(args: {
   const ours = open.filter((t) => t.assignedTo === null);
 
   return {
+    role,
+    unread,
     mine,
     ours,
     theirCount: open.filter((t) => t.assignedTo === other).length,
@@ -69,8 +87,9 @@ export function weekAheadContext(args: {
  */
 export function contextLines(
   ctx: WeekAheadContext,
-  tz: string = ctx.tz ?? runtimeZone(),
+  partnerName = "your partner",
 ): { mine: string; ours: string; events: string } {
+  const { tz } = ctx;
   const local = (iso: string): string => `${localDateKey(iso, tz)} at ${timeIn(iso, tz)}`;
   const taskDay = (t: Task): string => {
     const due = t.dueAt as string;
@@ -83,13 +102,22 @@ export function contextLines(
   const eventDay = (e: CalendarEvent): string =>
     e.allDay || Number.isNaN(Date.parse(e.start)) ? e.start.slice(0, 10) : local(e.start);
   const task = (t: Task) => `- ${t.title}${t.dueAt ? ` (due ${taskDay(t)})` : ""}`;
-  const event = (e: CalendarEvent) =>
-    `- ${e.title}${e.allDay ? " (all day)" : ""} on ${eventDay(e)}`;
+  const whose = ({ who }: WeekEvent) =>
+    !who ? "" : who === "both" ? " (both of you)" : who === ctx.role ? " (yours)" : ` (${partnerName}’s)`;
+  const event = (e: WeekEvent) => `- ${e.title}${whose(e)}${e.allDay ? " (all day)" : ""} on ${eventDay(e)}`;
   return {
-    mine: ctx.mine.slice(0, 20).map(task).join("\n"),
-    ours: ctx.ours.slice(0, 20).map(task).join("\n"),
-    events: ctx.events.slice(0, 25).map(event).join("\n"),
+    mine: cappedLines(ctx.mine.map(task), 20).join("\n"),
+    ours: cappedLines(ctx.ours.map(task), 20).join("\n"),
+    events: cappedLines(ctx.events.map(event), 25).join("\n"),
   };
+}
+
+/** Which calendars are missing, in words for `role`; "" when both were read. */
+export function unreadLine(unread: SessionRole[], role: SessionRole, partnerName: string): string {
+  if (unread.length === 0) return "";
+  if (unread.length > 1) return "Neither calendar could be read.";
+  if (unread[0] === role) return "Your calendar couldn’t be read.";
+  return `${partnerName[0].toUpperCase()}${partnerName.slice(1)}’s calendar couldn’t be read.`;
 }
 
 /** A usable summary with no model involved. */
@@ -99,13 +127,20 @@ export function fallbackWeekAhead(ctx: WeekAheadContext, partnerName: string): s
   if (ctx.ours.length) bits.push(`${ctx.ours.length} unclaimed`);
   if (ctx.overdueCount) bits.push(`${ctx.overdueCount} already late`);
   if (ctx.theirCount) bits.push(`${partnerName} has ${ctx.theirCount}`);
-  if (ctx.events.length) bits.push(`${ctx.events.length} things on the calendar`);
+  const n = ctx.events.length;
+  if (n) bits.push(`${n} thing${n === 1 ? "" : "s"} on the calendar`);
 
-  if (bits.length === 0) return "A clear week on the shared list — nothing booked, nothing pending.";
+  const missing = unreadLine(ctx.unread, ctx.role, partnerName);
+  if (bits.length === 0) {
+    return missing
+      ? `Nothing pending on the shared list. ${missing}`
+      : "A clear week on the shared list — nothing booked, nothing pending.";
+  }
 
-  const head = `Week ahead: ${bits.join(" · ")}.`;
   const first = ctx.mine[0] ?? ctx.ours[0];
-  return first ? `${head} Starting with “${first.title}”.` : head;
+  return [`Week ahead: ${bits.join(" · ")}.`, first && `Starting with “${first.title}”.`, missing]
+    .filter(Boolean)
+    .join(" ");
 }
 
 // ── The last one sent ──────────────────────────────────────────────────────
@@ -184,13 +219,6 @@ export function normalizeWeekTime(time: string): string {
  * answer in any timezone.
  */
 export function weekWindow(todayKey: string): { fromKey: string; toKey: string } {
-  const fromKey = shiftKey(todayKey, 1);
-  return { fromKey, toKey: shiftKey(fromKey, 7) };
-}
-
-function shiftKey(dateLocal: string, days: number): string {
-  const [y, m, d] = dateLocal.split("-").map(Number);
-  const at = new Date(Date.UTC(y, m - 1, d));
-  at.setUTCDate(at.getUTCDate() + days);
-  return at.toISOString().slice(0, 10);
+  const fromKey = addDaysToDateKey(todayKey, 1);
+  return { fromKey, toKey: addDaysToDateKey(fromKey, 7) };
 }

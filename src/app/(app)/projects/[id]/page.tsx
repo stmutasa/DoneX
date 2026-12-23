@@ -8,7 +8,7 @@ import { fetcher, keys, matchKey, projectsApi } from "@/lib/api";
 import type { Project, Task } from "@/lib/types";
 import { Page } from "@/components/shell/Page";
 import { Button, IconButton } from "@/components/ui/Button";
-import { EmptyState, SkeletonRows } from "@/components/ui/Misc";
+import { EmptyState, LoadFailed, SkeletonRows } from "@/components/ui/Misc";
 import { useConfirm } from "@/components/ui/Confirm";
 import { useToast } from "@/components/ui/Toast";
 import { IconArchive, IconChevronLeft, IconPencil, IconPlus, IconSparkles, IconTrash } from "@/components/ui/icons";
@@ -18,9 +18,6 @@ import { TaskEditor } from "@/components/tasks/TaskEditor";
 import { TaskGroup, TaskList } from "@/components/tasks/TaskList";
 import { QuickAddSheet } from "@/components/tasks/QuickAdd";
 
-/** Archived projects included, so an archived one still opens here and can be restored. */
-const PROJECTS_KEY = `${keys.projects()}?includeArchived=1`;
-
 export default function ProjectDetailPage() {
   const params = useParams<{ id: string }>();
   const id = params?.id ?? "";
@@ -29,8 +26,8 @@ export default function ProjectDetailPage() {
   const toast = useToast();
   const { mutate: globalMutate } = useSWRConfig();
 
-  const { data: projectData } = useSWR<{ projects: Project[] }>(PROJECTS_KEY, fetcher);
-  const { data, isLoading } = useSWR<{ tasks: Task[] }>(
+  const { data: projectData, mutate: mutateProjects } = useSWR<{ projects: Project[] }>(keys.projects(), fetcher);
+  const { data, isLoading, mutate } = useSWR<{ tasks: Task[] }>(
     id ? keys.tasks({ projectId: id, includeDone: true }) : null,
     fetcher,
   );
@@ -103,8 +100,8 @@ export default function ProjectDetailPage() {
           <h1 className="truncate text-2xl font-semibold tracking-tight text-ink">
             {project?.name ?? "…"}
           </h1>
-          <p className="mt-0.5 text-[13.5px] text-muted">
-            {open.length} open · {done.length} done
+          <p className="mt-0.5 min-h-[20px] text-[13.5px] text-muted">
+            {data ? `${open.length} open · ${done.length} done` : null}
           </p>
         </div>
         <div className="flex shrink-0 items-center gap-0.5">
@@ -114,7 +111,7 @@ export default function ProjectDetailPage() {
           <IconButton label={project?.archived ? "Restore project" : "Archive project"} onClick={archive}>
             <IconArchive className="h-[18px] w-[18px]" />
           </IconButton>
-          <IconButton label="Delete project" className="text-danger" onClick={remove}>
+          <IconButton label="Delete project" className="!text-danger" onClick={remove}>
             <IconTrash className="h-[18px] w-[18px]" />
           </IconButton>
         </div>
@@ -150,6 +147,14 @@ export default function ProjectDetailPage() {
 
       {isLoading ? (
         <SkeletonRows rows={4} />
+      ) : !data ? (
+        <LoadFailed
+          what="this project"
+          onRetry={() => {
+            void mutate();
+            void mutateProjects();
+          }}
+        />
       ) : tasks.length === 0 ? (
         <EmptyState
           emoji="🌱"

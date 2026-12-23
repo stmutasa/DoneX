@@ -10,11 +10,11 @@ const bodySchema = z.object({
 });
 
 /**
- * Single-user app: an authenticated session may set a new PIN without the old
- * one (whoever holds an unlocked session already has full access, and this is
- * the recovery path when the PIN is forgotten but a device is still signed in).
- * Every other owner session is signed out, so a PIN changed because someone
- * saw it locks that person out straight away.
+ * The owner's session may set a new PIN without the old one: whoever holds an
+ * unlocked session already has full access, and this is the way back in when
+ * the PIN is forgotten but a device is still signed in. Every other owner
+ * session is signed out, so a PIN changed because someone saw it locks that
+ * person out straight away.
  */
 export async function POST(req: NextRequest) {
   const gate = await requireOwner();

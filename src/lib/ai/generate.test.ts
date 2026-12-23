@@ -32,8 +32,9 @@ vi.mock("@/lib/ai/adapters", async (importOriginal) => {
   };
 });
 
-const { briefingTasks, eventsOnDate, generateBriefing, generateWeeklyReview, offsetZone, viewpointNames } =
-  await import("@/lib/ai/generate");
+const { briefingTasks, generateBriefing, generateWeeklyReview, viewpointNames } = await import("@/lib/ai/generate");
+const { eventsOnDate } = await import("@/lib/calendarDays");
+const { offsetZone } = await import("@/lib/trips");
 const { getDb } = await import("@/lib/db");
 const { settingsRepo, tasksRepo } = await import("@/lib/db/repos");
 
@@ -74,16 +75,6 @@ function task(over: Partial<Task>): Task {
     ...over,
   };
 }
-
-describe("offsetZone", () => {
-  it("writes minutes east of UTC as a fixed-offset zone", () => {
-    expect(offsetZone(540)).toBe("+09:00");
-    expect(offsetZone(330)).toBe("+05:30");
-    expect(offsetZone(-600)).toBe("-10:00");
-    expect(offsetZone(-210)).toBe("-03:30");
-    expect(offsetZone(0)).toBe("+00:00");
-  });
-});
 
 describe("briefingTasks", () => {
   const ids = (list: Task[]) => list.map((t) => t.title).sort();
@@ -147,7 +138,7 @@ describe("generateBriefing on a trip", () => {
 
     const prompt = model.calls[0].prompt;
     expect(prompt).toContain("DATE: 2026-10-27 (Tuesday), local time 07:00");
-    const dueToday = prompt.split("DUE TODAY")[1].split("OVERDUE")[0];
+    const dueToday = prompt.split("ON TODAY'S LIST")[1].split("OVERDUE")[0];
     expect(dueToday).toContain("Call the hotel");
     // Momentum is about the trip's day, which has only just begun.
     const momentum = prompt.split("MOMENTUM")[1];
@@ -222,5 +213,19 @@ describe("generateWeeklyReview", () => {
 
     const review = await generateWeeklyReview("2026-W43", { force: true });
     expect(review.createdCount).toBe(13);
+  });
+
+  it("counts the best day itself, whatever the model says", async () => {
+    model.answer = JSON.stringify({ bestDay: "2026-10-05", narrative: "A week.", suggestions: [] });
+    const log = getDb().prepare(
+      "INSERT INTO completions(id,task_id,title,completed_at,date_local) VALUES(?,?,?,?,?)",
+    );
+    const days = ["2026-10-12", "2026-10-14", "2026-10-14", "2026-10-16", "2026-10-19", "2026-10-19", "2026-10-19"];
+    days.forEach((day, i) => log.run(`best-${i}`, `best-${i}`, "chore", `${day}T15:00:00.000Z`, day));
+
+    // ISO week 42 is Mon 12 – Sun 18 October: the busier Monday after it doesn't count.
+    const review = await generateWeeklyReview("2026-W42", { force: true });
+    expect(review.bestDay).toBe("2026-10-14");
+    expect(review.completedCount).toBe(4);
   });
 });

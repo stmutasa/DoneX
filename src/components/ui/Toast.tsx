@@ -2,8 +2,8 @@
 
 import { createContext, useCallback, useContext, useMemo, useRef, useState } from "react";
 import type { ReactNode } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import { cn } from "@/lib/utils";
+import { Presence } from "./Presence";
 import { IconCheck, IconX } from "./icons";
 
 export type ToastTone = "success" | "error" | "info";
@@ -34,7 +34,12 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const show = useCallback<ToastApi["show"]>(
     (message, tone = "info", action) => {
       const id = ++seq.current;
-      setItems((prev) => [...prev.slice(-2), { id, message, tone, action }]);
+      setItems((prev) =>
+        // Several requests failing at once say it once.
+        !action && prev.some((t) => !t.action && t.tone === tone && t.message === message)
+          ? prev
+          : [...prev.slice(-2), { id, message, tone, action }],
+      );
       window.setTimeout(() => dismiss(id), tone === "error" ? 5200 : 3400);
     },
     [dismiss],
@@ -52,52 +57,47 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={api}>
       {children}
-      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[90] flex flex-col items-center gap-2 px-4 pb-[calc(env(safe-area-inset-bottom,0px)+84px)] sm:pb-8">
-        <AnimatePresence initial={false}>
+      {/* On a phone, above the + button as well as the tab bar. */}
+      <div className="pointer-events-none fixed inset-x-0 bottom-0 z-[90] flex flex-col items-center px-4 pb-[calc(env(safe-area-inset-bottom,0px)+152px)] sm:pb-8">
+        <Presence>
           {items.map((t) => (
-            <motion.div
+            <div
               key={t.id}
-              layout
-              initial={{ opacity: 0, y: 16, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.97 }}
-              transition={{ type: "spring", stiffness: 460, damping: 34 }}
-              className={cn(
-                "pointer-events-auto flex w-full max-w-sm items-center gap-2.5 rounded-2xl border px-4 py-3 shadow-lift",
-                "border-stroke bg-elev/95 backdrop-blur",
-              )}
+              className="leaves-row pointer-events-auto mt-2 w-full max-w-sm [--arrive-from:16px]"
               role="status"
             >
-              <span
-                className={cn(
-                  "grid h-5 w-5 shrink-0 place-items-center rounded-full",
-                  t.tone === "success" && "bg-ok/15 text-ok",
-                  t.tone === "error" && "bg-danger/15 text-danger",
-                  t.tone === "info" && "bg-accent-soft text-accent",
-                )}
-              >
-                {t.tone === "error" ? (
-                  <IconX className="h-3.5 w-3.5" strokeWidth={2.4} />
-                ) : (
-                  <IconCheck className="h-3.5 w-3.5" strokeWidth={2.4} />
-                )}
-              </span>
-              <p className="min-w-0 flex-1 text-[14px] leading-snug text-ink">{t.message}</p>
-              {t.action ? (
-                <button
-                  type="button"
-                  className="shrink-0 text-[13px] font-medium text-accent"
-                  onClick={() => {
-                    t.action?.onClick();
-                    dismiss(t.id);
-                  }}
+              <div className="flex items-center gap-2.5 rounded-2xl border border-stroke bg-elev/95 px-4 py-3 shadow-lift backdrop-blur">
+                <span
+                  className={cn(
+                    "grid h-5 w-5 shrink-0 place-items-center rounded-full",
+                    t.tone === "success" && "bg-ok/15 text-ok",
+                    t.tone === "error" && "bg-danger/15 text-danger",
+                    t.tone === "info" && "bg-accent-soft text-accent",
+                  )}
                 >
-                  {t.action.label}
-                </button>
-              ) : null}
-            </motion.div>
+                  {t.tone === "error" ? (
+                    <IconX className="h-3.5 w-3.5" strokeWidth={2.4} />
+                  ) : (
+                    <IconCheck className="h-3.5 w-3.5" strokeWidth={2.4} />
+                  )}
+                </span>
+                <p className="min-w-0 flex-1 text-[14px] leading-snug text-ink">{t.message}</p>
+                {t.action ? (
+                  <button
+                    type="button"
+                    className="shrink-0 text-[13px] font-medium text-accent"
+                    onClick={() => {
+                      t.action?.onClick();
+                      dismiss(t.id);
+                    }}
+                  >
+                    {t.action.label}
+                  </button>
+                ) : null}
+              </div>
+            </div>
           ))}
-        </AnimatePresence>
+        </Presence>
       </div>
     </ToastContext.Provider>
   );

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { requireOwner } from "@/lib/auth";
 import { googleRepo } from "@/lib/db/repos";
-import { googleConfigured } from "@/lib/google/oauth";
+import { googleConfigured, googleExpired } from "@/lib/google/oauth";
 import { lastScanState } from "@/lib/google/gmail";
 import type { GoogleStatus } from "@/lib/types";
 
@@ -15,6 +15,7 @@ export async function GET() {
   const status: GoogleStatus = {
     configured: googleConfigured(),
     connected: !!tokens,
+    expired: googleExpired(),
     email: tokens?.email || null,
     scopes: tokens?.scopes ?? [],
     gmailScan: lastScanState(),

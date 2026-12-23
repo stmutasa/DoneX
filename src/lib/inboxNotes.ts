@@ -1,5 +1,5 @@
 /**
- * Notes for a task the AI lifted out of the inbox.
+ * What an inbox item becomes when it is made into a task.
  *
  * A title like "Renew the parking permit" loses the thing that made it
  * actionable — who asked, by when, for how much, which reference number. The
@@ -7,9 +7,12 @@
  * line saying where it came from, so it still makes sense next Tuesday.
  * Pure and client-safe.
  */
+import type { InboxItem, InboxSuggestion } from "@/lib/types";
+import { isoFromLocal, localDateKey } from "@/lib/utils";
 
 const MAX_SUMMARY = 400;
 const MAX_EXCERPT = 300;
+const MAX_TITLE = 120;
 
 export interface InboxNoteSource {
   /** the AI's summary of the sender's intent; empty when it gave none */
@@ -58,22 +61,55 @@ function sourceLabel(source: string): string {
   return source || "capture";
 }
 
+/** "From Ana · email · Nov 3" */
+function provenance(input: Omit<InboxNoteSource, "summary">): string {
+  // A quick thought names no sender, because it is the user's own.
+  const who = collapse(input.fromLabel).slice(0, 120) || (input.source === "quick" ? "you" : "an unknown sender");
+  return [`From ${who}`, sourceLabel(input.source), whenLabel(input.receivedAt, input.tz)].filter(Boolean).join(" · ");
+}
+
+/** What to say where a deadline was worked out. A scan reads only the start of
+ *  an email, so that is all it can speak for. */
+export const noDateIn = (source: string): string =>
+  source === "gmail" ? "No date in the preview" : "No date was given";
+
 /** The notes body for a task created from an inbox item. */
 export function composeInboxNotes(input: InboxNoteSource): string {
   const summary = collapse(input.summary ?? "").slice(0, MAX_SUMMARY);
   const body = summary || excerpt(input.content);
 
-  const who = collapse(input.fromLabel).slice(0, 120);
-  const when = whenLabel(input.receivedAt, input.tz);
-  const parts = [`From ${who || "an unknown sender"}`, sourceLabel(input.source), when].filter(
-    Boolean,
-  );
-  const provenance = parts.join(" · ");
-
   // Said once, in words, so a worked-out date is never mistaken later for one
   // the sender actually gave.
   const why = collapse(input.suggestedDeadline ?? "");
-  const deadline = why ? `Suggested deadline — no date was given: ${why}.` : "";
+  const said = noDateIn(input.source);
+  const deadline = why ? `Suggested deadline — ${said[0].toLowerCase()}${said.slice(1)}: ${why}.` : "";
 
-  return [body, deadline, provenance].filter(Boolean).join("\n\n");
+  return [body, deadline, provenance(input)].filter(Boolean).join("\n\n");
+}
+
+/** The task an item makes when nothing was suggested for it: its text is the
+ *  title, and goes in the notes in full when the title can't hold it. */
+export function plainTask(item: InboxItem, tz?: string): { title: string; notes: string } {
+  const text = item.content.trim();
+  const flat = collapse(text);
+  const cut = flat.length > MAX_TITLE;
+  const from = item.source === "quick" ? "" : provenance({ ...item, tz });
+  return {
+    title: cut ? `${flat.slice(0, MAX_TITLE - 1).trimEnd()}…` : flat,
+    notes: [cut || text.includes("\n") ? text : "", from].filter(Boolean).join("\n\n"),
+  };
+}
+
+/**
+ * What is suggested for an item, as it should read today. A deadline that was
+ * only worked out moves up to today once it has passed: nobody was late for a
+ * guess. A date the sender named stays, because that is the truth.
+ */
+export function liveSuggestion(item: InboxItem, tz: string, now: Date = new Date()): InboxSuggestion | null {
+  const { suggestion } = item;
+  const dueAt = suggestion?.task?.dueAt;
+  if (!suggestion?.task || !suggestion.dueSuggested || !dueAt) return suggestion;
+  const today = localDateKey(now, tz);
+  if (localDateKey(dueAt, tz) >= today) return suggestion;
+  return { ...suggestion, task: { ...suggestion.task, dueAt: isoFromLocal(today, "00:00", tz) } };
 }

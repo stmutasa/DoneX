@@ -1,7 +1,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 
 // A throwaway data directory per run, so the real one is never touched.
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "donex-expiry-"));
@@ -11,12 +11,19 @@ const { getDb } = await import("@/lib/db");
 const { inboxRepo, feedbackRepo } = await import("@/lib/db/repos");
 const { expireStaleInbox } = await import("@/lib/ai/generate");
 
+const DAY = 86_400_000;
+const NOW = new Date("2026-12-10T15:00:00Z");
+// The repos stamp rows with the clock, so it has to agree with NOW.
+vi.useFakeTimers({ toFake: ["Date"], now: NOW });
+
 afterAll(() => {
+  vi.useRealTimers();
   fs.rmSync(DIR, { recursive: true, force: true });
 });
 
-const DAY = 86_400_000;
-const NOW = new Date("2026-12-10T15:00:00Z");
+beforeEach(() => {
+  getDb().exec("DELETE FROM inbox_items");
+});
 
 /** An inbox item that landed `daysAgo` days before NOW. */
 function landed(content: string, daysAgo: number) {
@@ -48,12 +55,13 @@ describe("expireStaleInbox", () => {
     expect(expireStaleInbox(NOW)).toBe(1);
     inboxRepo.restore(item.id);
     expect(inboxRepo.get(item.id)?.status).toBe("new");
-    expect(expireStaleInbox(new Date())).toBe(0);
+    expect(expireStaleInbox(new Date(NOW.getTime() + 6 * DAY))).toBe(0);
+    expect(expireStaleInbox(new Date(NOW.getTime() + 7 * DAY))).toBe(1);
   });
 
   it("clears every stale item, not just the newest hundred", () => {
     for (let i = 0; i < 130; i++) landed(`Old item ${i}`, 8);
     expect(expireStaleInbox(NOW)).toBe(130);
-    expect(inboxRepo.newCount()).toBe(2); // only the fresh one and the restored one are left
+    expect(inboxRepo.newCount()).toBe(0);
   });
 });

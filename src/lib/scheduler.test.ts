@@ -10,23 +10,43 @@ process.env.DATA_DIR = DIR;
 
 /** Everything the scheduler reaches outside the database, faked and recorded. */
 const fake = vi.hoisted(() => ({
-  sent: [] as { title: string; body: string; url?: string; tag?: string; roles?: string[] }[],
+  sent: [] as {
+    title: string;
+    body: string;
+    url?: string;
+    tag?: string;
+    dueAt?: string | null;
+    urgent?: boolean;
+    roles?: string[];
+    stillDue?: () => boolean;
+  }[],
   /** what sendPushToAll reports as delivered */
   delivered: 1,
+  /** who has a device signed up for alerts */
+  devices: ["owner", "partner"] as string[],
   onSend: null as null | ((title: string) => void),
   ai: false,
   reviews: [] as { weekKey: string; force?: boolean }[],
+  /** what goes wrong with writing one */
+  reviewError: "",
   briefings: [] as { dateLocal: string; force?: boolean; awayOffsetMinutes?: number | null }[],
+  /** holds the model back until it resolves */
+  thinking: null as null | Promise<void>,
+  digests: [] as { role: string; dateLocal?: string; tz?: string }[],
+  /** the items of each triage run, and how each one ends */
+  triaged: [] as string[][],
+  verdict: (() => ({ status: "fulfilled", value: null })) as (id: string) => PromiseSettledResult<unknown>,
   feed: { events: [] as CalendarEvent[], warning: null as string | null },
 }));
 
 vi.mock("@/lib/push", () => ({
-  hasPushSubscriptions: () => true,
+  hasPushSubscriptions: (roles = ["owner", "partner"]) => fake.devices.some((d) => roles.includes(d)),
   sendPushToAll: async (
     payload: { title: string; body: string; url?: string; tag?: string },
     roles?: string[],
+    opts?: { retry?: true | (() => boolean) },
   ) => {
-    fake.sent.push({ ...payload, roles });
+    fake.sent.push({ ...payload, roles, stillDue: typeof opts?.retry === "function" ? opts.retry : undefined });
     fake.onSend?.(payload.title);
     return fake.delivered;
   },
@@ -39,6 +59,7 @@ vi.mock("@/lib/ai", () => ({
     opts: { force?: boolean; awayOffsetMinutes?: number | null } = {},
   ) => {
     fake.briefings.push({ dateLocal, ...opts });
+    await fake.thinking;
     return {
       dateLocal,
       greeting: "Morning",
@@ -48,9 +69,13 @@ vi.mock("@/lib/ai", () => ({
     };
   },
   // Empty means nothing to say, which keeps digests out of these tests.
-  generateJointDigest: async () => "",
+  generateJointDigest: async (role: string, on?: { dateLocal?: string; tz?: string }) => {
+    fake.digests.push({ role, ...on });
+    return "";
+  },
   generateWeeklyReview: async (weekKey: string, opts?: { force?: boolean }) => {
     fake.reviews.push({ weekKey, force: opts?.force });
+    if (fake.reviewError) throw new Error(fake.reviewError);
     return {
       weekKey,
       completedCount: 4,
@@ -63,9 +88,11 @@ vi.mock("@/lib/ai", () => ({
     };
   },
   refreshFallbackModel: async () => undefined,
-  sweepAutoDismissable: () => 0,
   expireStaleInbox: () => 0,
-  triageInboxItem: async () => undefined,
+  triageItems: async (ids: string[]) => {
+    fake.triaged.push(ids);
+    return ids.map((id) => fake.verdict(id));
+  },
 }));
 
 vi.mock("@/lib/google/gmail", () => ({ scanGmail: async () => 0 }));
@@ -105,11 +132,10 @@ vi.mock("@/lib/backup", () => ({
 
 vi.mock("@/lib/weekAheadStore", () => ({
   buildWeekAhead: async () => ({ text: "A busy week.", weekOf: "" }),
-  kvLastWeekAheadWeek: (role: string) => `sched.lastWeekAhead.${role}`,
 }));
 
 const { getDb } = await import("@/lib/db");
-const { briefingsRepo, projectsRepo, settingsRepo, tasksRepo } = await import("@/lib/db/repos");
+const { briefingsRepo, inboxRepo, projectsRepo, settingsRepo, tasksRepo } = await import("@/lib/db/repos");
 let scheduler = await import("@/lib/scheduler");
 
 /** A fresh process: module state (the trip cache, the tick lock) gone, the database kept. */
@@ -161,12 +187,16 @@ afterAll(() => {
 });
 
 beforeEach(async () => {
-  getDb().prepare("DELETE FROM settings WHERE key LIKE 'sched.%'").run();
-  getDb().prepare("DELETE FROM tasks").run();
-  getDb().prepare("DELETE FROM briefings").run();
+  getDb().exec("DELETE FROM settings WHERE key LIKE 'sched.%'; DELETE FROM tasks; DELETE FROM inbox_items; DELETE FROM briefings");
   fake.sent = [];
   fake.reviews = [];
+  fake.reviewError = "";
   fake.briefings = [];
+  fake.digests = [];
+  fake.thinking = null;
+  fake.triaged = [];
+  fake.verdict = () => ({ status: "fulfilled", value: null });
+  fake.devices = ["owner", "partner"];
   fake.delivered = 1;
   fake.onSend = null;
   fake.ai = false;
@@ -265,6 +295,18 @@ describe("catching up a missed minute", () => {
   });
 });
 
+describe("the shared list's morning digest", () => {
+  it("isn't written for someone with no device to read it on, and still goes if one signs up in time", async () => {
+    settingsRepo.updateApp({ joint: { partnerPinHash: "set", partnerDigestEnabled: true, partnerDigestTime: "07:00" } });
+    fake.devices = ["owner"];
+    await tickAt("2026-10-27T11:05:00Z"); // 7:05 AM EDT
+    expect(fake.digests).toEqual([]);
+    fake.devices = ["owner", "partner"];
+    await tickAt("2026-10-27T12:00:00Z");
+    expect(fake.digests.map((d) => d.role)).toEqual(["partner"]);
+  });
+});
+
 describe("Sunday evening in New York", () => {
   beforeEach(() => {
     fake.ai = true;
@@ -274,13 +316,17 @@ describe("Sunday evening in New York", () => {
     });
   });
 
-  it("sends the week ahead and a freshly written review of the week ending today", async () => {
+  it("sends the week ahead and a freshly written review of the week ending today, once each", async () => {
     await tickAt("2026-10-25T22:07:00Z"); // Sun 6:07 PM EDT
     expect(sentWhere((s) => s.tag === "week-ahead-2026-W43")).toHaveLength(1);
     expect(fake.reviews).toEqual([{ weekKey: "2026-W43", force: true }]);
     const [review] = sentWhere((s) => s.title === "Your week in review");
     expect(review.url).toBe("/review?week=2026-W43");
     expect(review.body).toBe("A steady week.");
+
+    await tickAt("2026-10-25T22:30:00Z"); // both are still inside their window
+    expect(sentWhere((s) => s.title === "The week ahead")).toHaveLength(1);
+    expect(sentWhere((s) => s.title === "Your week in review")).toHaveLength(1);
   });
 
   it("takes the weekly backup at 9 PM, when UTC is already Monday, once", async () => {
@@ -315,27 +361,41 @@ describe("a weekly review set for Monday", () => {
     );
   });
 
-  it("doesn't skip a review on upgrade because the old key named a different week", async () => {
-    // Before, Monday 2026-10-26's send stored the week it fell in: W44.
-    settingsRepo.setKV("sched.lastReviewWeek", "2026-W44");
-    await tickAt("2026-11-02T14:10:00Z"); // Mon 9:10 AM EST, reviewing W44
-    expect(sentWhere((s) => s.url === "/review?week=2026-W44")).toHaveLength(1);
-    expect(settingsRepo.getKV("sched.lastReviewedWeek")).toBe("2026-W44");
+  it.each([
+    ["invalid x-api-key", null],
+    ["The model did not return valid JSON.", "2026-10-26"],
+  ])("notes a failure that cost money, so opening the alert doesn't pay for it again (%s)", async (reviewError, noted) => {
+    Object.assign(fake, { ai: true, reviewError });
+    await tickAt("2026-10-26T13:10:00Z");
+    expect(sentWhere((s) => s.title === "Your week in review")).toHaveLength(1);
+    expect(settingsRepo.getKV("review.autoFail.2026-W43")).toBe(noted);
+  });
+});
+
+describe("scheduled triage", () => {
+  const SLOTS = ["11:00", "19:00", "01:00"]; // 6 AM, 2 PM and 8 PM EST, the last already the next day in UTC
+  const runs = async (days: number) => {
+    for (let day = 0; day < days; day++) {
+      for (const [i, time] of SLOTS.entries()) await tickAt(`2026-12-0${day + 1 + (i === 2 ? 1 : 0)}T${time}:00Z`);
+    }
+  };
+  beforeEach(() => {
+    fake.ai = true;
+    getDb().prepare("DELETE FROM inbox_items").run();
+    vi.setSystemTime(new Date("2026-12-01T10:00:00Z"));
+    inboxRepo.create({ source: "sms", content: "unreadable" });
   });
 
-  it("doesn't send again when a deploy lands just after the old build's Monday send", async () => {
-    settingsRepo.updateApp({ notifications: { weeklyTime: "20:00" } });
-    // The old build sent at 8 PM Monday 2026-10-26 and stored the week it fell in.
-    settingsRepo.setKV("sched.lastReviewWeek", "2026-W44");
-    await tickAt("2026-10-27T01:30:00Z"); // 9:30 PM EDT, inside the window
-    expect(sentWhere((s) => s.title === "Your week in review")).toHaveLength(0);
+  it("stops asking about an item the model can't answer for, after three runs", async () => {
+    fake.verdict = () => ({ status: "rejected", reason: new Error("The model did not return valid JSON.") });
+    await runs(3);
+    expect(fake.triaged.filter((ids) => ids.length)).toHaveLength(3);
   });
 
-  it("still honours the old key on a Sunday, where it meant the same week", async () => {
-    settingsRepo.updateApp({ notifications: { weeklyDay: 0, weeklyTime: "18:00" } });
-    settingsRepo.setKV("sched.lastReviewWeek", "2026-W43");
-    await tickAt("2026-10-25T22:10:00Z"); // Sun 6:10 PM EDT
-    expect(sentWhere((s) => s.title === "Your week in review")).toHaveLength(0);
+  it("keeps asking while the provider can't be reached", async () => {
+    fake.verdict = () => ({ status: "rejected", reason: new Error("The AI provider is overloaded. The backup said: The model did not return valid JSON.") });
+    await runs(3);
+    expect(fake.triaged.filter((ids) => ids.length)).toHaveLength(9);
   });
 });
 
@@ -401,7 +461,7 @@ describe("reminders", () => {
     settingsRepo.updateApp({ notifications: { remindersEnabled: true } });
   });
   const reminders = () => sentWhere((s) => s.title.startsWith("⏰"));
-  const NOW = "2026-10-27T22:00:00Z";
+  const NOW = "2026-10-27T22:00:00.000Z";
   const minutesAgo = (n: number) => new Date(Date.parse(NOW) - n * 60_000).toISOString();
 
   it("keeps the owner's project names off joint reminders", async () => {
@@ -417,6 +477,8 @@ describe("reminders", () => {
     expect(joint?.body).not.toContain("Job search");
     expect(joint?.roles).toBeUndefined();
     expect(mine?.body).toContain("Job search - Acme");
+    // The phone puts the hour on its own clock (sw.js), and is woken for it.
+    expect(mine).toMatchObject({ body: expect.stringMatching(/^Due at [\d:]+ [AP]M/), dueAt: due.dueAt, urgent: true });
     expect(mine?.roles).toEqual(["owner"]);
   });
 
@@ -424,6 +486,47 @@ describe("reminders", () => {
     tasksRepo.create({ title: "water the plants", space: "joint", dueAt: minutesAgo(1) });
     await tickAt(NOW);
     expect(reminders()[0].roles).toEqual(["owner"]);
+  });
+
+  it("is handed over once, to be tried again only while the task is still due then", async () => {
+    const after = (n: number) => new Date(Date.parse(NOW) + n * 60_000).toISOString();
+    const made = ["take the bread out", "call back", "water the plants"].map((title) => tasksRepo.create({ title, dueAt: NOW }));
+    fake.delivered = 0; // the push service is down: push.ts keeps trying
+    for (const n of [0, 1, 2]) await tickAt(after(n));
+    expect(reminders()).toHaveLength(3);
+    expect(reminders().map((s) => s.stillDue?.())).toEqual([true, true, true]);
+
+    tasksRepo.setDone(made[0].id, true);
+    tasksRepo.update(made[1].id, { dueAt: after(60) });
+    expect(reminders().map((s) => s.stillDue?.())).toEqual([false, false, true]);
+  });
+
+  it("keeps yours for your phone when only the other one is signed up", async () => {
+    tasksRepo.create({ title: "take the tablet", dueAt: NOW });
+    fake.devices = ["partner"];
+    await tickAt(NOW);
+    expect(reminders()).toHaveLength(0);
+    fake.devices = ["partner", "owner"]; // the owner's phone signs up half an hour later
+    await tickAt(new Date(Date.parse(NOW) + 30 * 60_000).toISOString());
+    expect(reminders().map((s) => s.title)).toEqual(["⏰ take the tablet"]);
+  });
+
+  it("doesn't wait for a slow model", async () => {
+    settingsRepo.updateApp({ notifications: { briefingEnabled: true, briefingTime: "18:00" } });
+    fake.ai = true;
+    let answer = () => {};
+    fake.thinking = new Promise((r) => (answer = r));
+    vi.setSystemTime(new Date(NOW)); // 6:00 PM EDT
+    const morning = scheduler.tick();
+    await new Promise((r) => setTimeout(r, 0));
+    tasksRepo.create({ title: "leave for the train", dueAt: NOW });
+    vi.setSystemTime(new Date(Date.parse(NOW) + 60_000));
+    await scheduler.tick();
+    expect(reminders()).toHaveLength(1);
+    expect(briefings()).toHaveLength(0);
+    answer();
+    await morning;
+    expect(briefings()).toHaveLength(1);
   });
 
   it("lets a stale backlog go quietly instead of sending a burst ahead of what is due now", async () => {
@@ -509,30 +612,6 @@ describe("on a trip", () => {
     },
   ];
 
-  it("isn't skipped the next Sunday by a key the old build wrote from a trip", async () => {
-    settingsRepo.updateApp({ joint: { ownerWeekAheadEnabled: true, ownerWeekAheadTime: "18:00" } });
-    // Sun Oct 25 6 PM in Honolulu was Mon at home: the old build stored W44.
-    settingsRepo.setKV("sched.lastWeekAhead.owner", "2026-W44");
-    settingsRepo.setKV(
-      "joint.weekAhead.owner",
-      JSON.stringify({ text: "Last week's.", weekOf: "2026-10-26", at: "2026-10-26T04:00:00Z" }),
-    );
-    await tickAt("2026-11-01T23:05:00Z"); // Sun Nov 1, 6:05 PM EST, back home
-    expect(sentWhere((s) => s.tag === "week-ahead-2026-W44")).toHaveLength(1);
-    expect(settingsRepo.getKV("sched.weekAheadWeek.owner")).toBe("2026-W44");
-  });
-
-  it("trusts the old key when the old build sent this very Sunday", async () => {
-    settingsRepo.updateApp({ joint: { ownerWeekAheadEnabled: true, ownerWeekAheadTime: "18:00" } });
-    settingsRepo.setKV("sched.lastWeekAhead.owner", "2026-W44");
-    settingsRepo.setKV(
-      "joint.weekAhead.owner",
-      JSON.stringify({ text: "This week's.", weekOf: "2026-11-02", at: "2026-11-01T23:00:00Z" }),
-    );
-    await tickAt("2026-11-01T23:30:00Z"); // a deploy half an hour after it went out
-    expect(sentWhere((s) => s.title === "The week ahead")).toHaveLength(0);
-  });
-
   it("keys the week ahead to the week where the owner is", async () => {
     fake.feed.events = HAWAII;
     settingsRepo.updateApp({
@@ -542,7 +621,7 @@ describe("on a trip", () => {
     // Sun 6:05 PM in Honolulu is already Monday (W44) at home.
     await tickAt("2026-10-26T04:05:00Z");
     expect(sentWhere((s) => s.tag === "week-ahead-2026-W43")).toHaveLength(1);
-    expect(settingsRepo.getKV("sched.lastWeekAhead.owner")).toBe("2026-W43");
+    expect(settingsRepo.getKV("sched.weekAheadWeek.owner")).toBe("2026-W43");
   });
 
   it("tells the briefing where you woke up", async () => {
@@ -553,6 +632,42 @@ describe("on a trip", () => {
     expect(fake.briefings).toEqual([
       { dateLocal: "2026-10-27", force: false, awayOffsetMinutes: -600 },
     ]);
+  });
+
+  it("writes the shared list's digest for the day, and on the clock, where you are", async () => {
+    fake.feed.events = HAWAII;
+    settingsRepo.updateApp({
+      joint: { partnerPinHash: "set", ownerDigestEnabled: true, ownerDigestTime: "19:00", partnerDigestEnabled: true, partnerDigestTime: "19:00" },
+    });
+    await tickAt("2026-10-27T23:05:00Z"); // Tue 7:05 PM in New York
+    await tickAt("2026-10-28T05:05:00Z"); // Tue 7:05 PM in Honolulu, already Wednesday at home
+    expect(fake.digests).toEqual([
+      { role: "partner", dateLocal: "2026-10-27", tz: "America/New_York" },
+      { role: "owner", dateLocal: "2026-10-27", tz: "-10:00" },
+    ]);
+  });
+
+  it("keeps Bedtime where you sleep", async () => {
+    fake.ai = true;
+    fake.feed.events = HAWAII;
+    settingsRepo.updateApp({ notifications: { quietHoursEnabled: true, quietStart: "22:00", quietEnd: "07:00" } });
+    vi.setSystemTime(new Date("2026-10-27T09:00:00Z"));
+    const text = inboxRepo.create({ source: "sms", content: "Can you call me back?" })!.id;
+    const thought = inboxRepo.create({ source: "quick", content: "The dentist is on Friday now" })!.id;
+    fake.verdict = (id) => {
+      inboxRepo.setSuggestion(id, { action: "ignore", reason: "", updatedTaskTitle: "Dentist" });
+      inboxRepo.resolve(id, "resolved");
+      return { status: "fulfilled", value: null };
+    };
+    // Night on both clocks, when the trip is found; then the 6 AM triage of
+    // New York at midnight in Honolulu, and the last minute of the night there.
+    for (const time of ["09:30", "10:00", "11:30", "16:59"]) await tickAt(`2026-10-27T${time}:00Z`);
+    expect([fake.triaged, fake.sent]).toEqual([[], []]);
+    await tickAt("2026-10-27T17:00:00Z"); // 7 AM in Honolulu
+    expect(fake.triaged).toEqual([[text]]);
+    await tickAt("2026-10-27T18:00:00Z"); // the 2 PM triage of New York
+    expect(fake.triaged).toEqual([[text], [thought]]);
+    expect(fake.sent.map((s) => s.body)).toEqual(["1 task updated"]);
   });
 
   it("holds the owner's jobs after a restart until the calendar has been read once", async () => {

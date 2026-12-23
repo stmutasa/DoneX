@@ -3,7 +3,7 @@
 import { useState } from "react";
 import type { RecurrenceRule } from "@/lib/types";
 import { WEEKDAY_INITIALS, WEEKDAY_NAMES, describeRecurrence } from "@/lib/format";
-import { cn } from "@/lib/utils";
+import { cn, weekdayOfKey } from "@/lib/utils";
 import { FieldLabel } from "@/components/ui/Field";
 import { IconMinus, IconPlusSmall } from "./stepper-icons";
 
@@ -30,15 +30,19 @@ const UNIT: Record<RecurrenceRule["freq"], string> = {
 
 export function RecurrenceBuilder({
   value,
+  anchor,
   onChange,
 }: {
   value: RecurrenceRule | null;
+  /** The task's day ("YYYY-MM-DD"): a new rule repeats on its weekday or day of the month. */
+  anchor: string;
   onChange: (next: RecurrenceRule | null) => void;
 }) {
   // What's typed in "Day of month" while editing, so the field can be empty
   // between keystrokes. null means show the rule's own value.
   const [dayDraft, setDayDraft] = useState<string | null>(null);
   const interval = Math.max(1, value?.interval ?? 1);
+  const anchorDay = Number(anchor.slice(8));
   const freq: Freq = !value
     ? "none"
     : value.freq === "monthly" && interval === QUARTER_MONTHS
@@ -54,19 +58,16 @@ export function RecurrenceBuilder({
       onChange(null);
       return;
     }
+    const byMonthDay = value?.byMonthDay ?? anchorDay;
     if (next === "quarterly") {
-      onChange({
-        freq: "monthly",
-        interval: QUARTER_MONTHS,
-        byMonthDay: value?.byMonthDay ?? new Date().getDate(),
-      });
+      onChange({ freq: "monthly", interval: QUARTER_MONTHS, byMonthDay });
       return;
     }
     // Leaving quarterly shouldn't carry its 3 over to "every 3 days".
     const carried = freq === "quarterly" ? 1 : interval;
     const base: RecurrenceRule = { freq: next, interval: carried };
-    if (next === "weekly") base.byWeekday = value?.byWeekday?.length ? value.byWeekday : [new Date().getDay()];
-    if (next === "monthly") base.byMonthDay = value?.byMonthDay ?? new Date().getDate();
+    if (next === "weekly") base.byWeekday = value?.byWeekday?.length ? value.byWeekday : [weekdayOfKey(anchor)];
+    if (next === "monthly") base.byMonthDay = byMonthDay;
     // A yearly rule can carry an anchor day the server pinned (29 for a Feb 29
     // task, kept through common years). Carry the day back when returning to
     // yearly, from monthly too: the server only honours it while the due date
@@ -171,7 +172,7 @@ export function RecurrenceBuilder({
                 min={1}
                 max={31}
                 inputMode="numeric"
-                value={dayDraft ?? String(value.byMonthDay ?? 1)}
+                value={dayDraft ?? String(value.byMonthDay ?? anchorDay)}
                 onChange={(e) => {
                   const raw = e.target.value;
                   setDayDraft(raw);

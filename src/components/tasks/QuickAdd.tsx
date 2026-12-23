@@ -3,9 +3,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import useSWR from "swr";
 import { fetcher, keys } from "@/lib/api";
-import { parseQuickPreview } from "@/lib/format";
+import { dueLabel, phoneZone, whenLabel } from "@/lib/format";
+import { loadParser } from "@/lib/offline";
 import { PRIORITY_META } from "@/lib/types";
-import type { Project, SessionRole, Task, TaskDraft } from "@/lib/types";
+import type { Project, Task, TaskDraft } from "@/lib/types";
+import { useMe } from "@/hooks/useMe";
 import { Button } from "@/components/ui/Button";
 import { Sheet } from "@/components/ui/Sheet";
 import { useToast } from "@/components/ui/Toast";
@@ -13,7 +15,7 @@ import { IconClock, IconFlag, IconFolder, IconSliders, IconTag } from "@/compone
 import { TaskEditor } from "./TaskEditor";
 import { useTaskMutations } from "./useTaskMutations";
 
-const deviceTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+type Parser = Awaited<ReturnType<typeof loadParser>>;
 
 /**
  * What the server's quick add would make of the text, for the editor to
@@ -28,9 +30,7 @@ async function draftFromQuickText(
 ): Promise<Partial<TaskDraft>> {
   if (!text) return { title: "", projectId };
   try {
-    // Loaded on demand: the parser is big, and only Details needs it here.
-    const { parseQuickAdd } = await import("@/lib/quickparse");
-    const { draft, matchedText } = parseQuickAdd(text, tz);
+    const { draft, matchedText } = (await loadParser())(text, tz, undefined, true, phoneZone());
     let title = draft.title;
     let project = projectId;
     const name = matchedText.project;
@@ -62,76 +62,80 @@ export function QuickAddSheet({
   projectId?: string | null;
   onAdded?: (task: Task) => void;
 }) {
-  const { create, save } = useTaskMutations();
+  const { create } = useTaskMutations();
   const toast = useToast();
   const [text, setText] = useState("");
+  const [parse, setParse] = useState<Parser | null>(null);
   const [saving, setSaving] = useState(false);
   const [editorOpen, setEditorOpen] = useState(false);
   const [editorInitial, setEditorInitial] = useState<Partial<TaskDraft>>({});
   const inputRef = useRef<HTMLInputElement>(null);
   // Set the moment a submit starts, before any re-render, so a second Enter
   // (or key repeat) can't add the same text again. A success keeps it set
-  // until the cleared text has rendered.
+  // until the sheet opens again: while it slides away it still takes keys.
   const inFlight = useRef(false);
   // Details is parsing the text: Add and Details wait, so the same text can't
   // be added and also opened in the editor.
   const [detailsPending, setDetailsPending] = useState(false);
   const detailsRef = useRef(false);
   const openRef = useRef(open);
+  /** Counts openings: a slow add must not clear or close what was opened since. */
+  const session = useRef(0);
 
-  // The app's zone (settings.tz, which /api/auth/me carries), as the server
-  // parses quick adds in it; the device's is the last resort.
-  const { data: me } = useSWR<{ role: SessionRole; tz?: string }>(
-    open ? keys.me() : null,
-    fetcher,
-  );
+  // Days are read in the app's zone, times on this device's clock, as the
+  // server does.
+  const me = useMe();
   const { data: projectData } = useSWR<{ projects: Project[] }>(
     open ? keys.projects() : null,
     fetcher,
   );
-  const tz = me?.tz || deviceTz;
+  const tz = me?.tz || phoneZone();
 
   useEffect(() => {
     openRef.current = open;
     if (open) {
+      session.current += 1;
+      inFlight.current = false;
+      setSaving(false);
       setText("");
-      // Fetch the parser now, so Details is instant and the chunk is cached
-      // for offline use.
-      void import("@/lib/quickparse").catch(() => undefined);
+      void loadParser().then((parser) => setParse(() => parser)).catch(() => undefined);
       const t = window.setTimeout(() => inputRef.current?.focus(), 120);
       return () => window.clearTimeout(t);
     }
   }, [open]);
 
-  useEffect(() => {
-    if (!text) inFlight.current = false;
-  }, [text]);
-
-  const preview = useMemo(() => parseQuickPreview(text), [text]);
-  const hasChips =
-    !!preview.project || preview.tags.length > 0 || preview.priority !== null || !!preview.when;
+  // The chips show what Add would save, so a misread date is seen in time.
+  const chips = useMemo(() => {
+    if (!parse || !text.trim()) return [];
+    const { draft, matchedText } = parse(text, tz, undefined, true, phoneZone());
+    return [
+      { Icon: IconClock, label: whenLabel(draft) },
+      // On a project's page, that project wins over a "#word".
+      { Icon: IconFolder, label: projectId ? "" : matchedText.project },
+      ...(draft.tags ?? []).map((tag) => ({ Icon: IconTag, label: tag })),
+      { Icon: IconFlag, label: draft.priority && PRIORITY_META[draft.priority].short },
+    ].filter((chip) => chip.label);
+  }, [parse, text, tz, projectId]);
 
   const submit = async () => {
     const value = text.trim();
     if (!value || inFlight.current || detailsRef.current) return;
     inFlight.current = true;
     setSaving(true);
+    const mine = session.current;
     let task: Task | null = null;
     try {
-      task = await create({ quick: value, projectId: projectId ?? undefined });
-      // The quick parser only sees the text, so scope it to the project explicitly.
-      if (task && projectId && task.projectId !== projectId) {
-        // Merge: offline, the answer can be just the patched fields.
-        const patched = await save(task.id, { projectId });
-        if (patched) task = { ...task, ...patched };
-      }
+      task = await create({ quick: value, tz: phoneZone(), projectId: projectId ?? undefined });
     } finally {
-      setSaving(false);
-      if (!task) inFlight.current = false;
+      if (session.current === mine) {
+        setSaving(false);
+        if (!task) inFlight.current = false;
+      }
     }
     if (task) {
-      toast.success(`Added “${task.title}”`);
+      toast.success(`Added “${task.title}”${task.dueAt ? ` · ${dueLabel(task.dueAt, task.allDay)}` : ""}`);
       onAdded?.(task);
+      if (session.current !== mine) return;
       setText("");
       onClose();
     }
@@ -199,27 +203,20 @@ export function QuickAddSheet({
             }}
             placeholder="Pay rent friday 5pm !p1 #home"
             enterKeyHint="done"
-            className="w-full bg-transparent pb-3 text-[19px] font-medium text-ink outline-none placeholder:text-faint"
+            className="mb-2 w-full bg-transparent py-1.5 text-[19px] font-medium text-ink outline-none placeholder:text-faint"
           />
 
-          {hasChips ? (
+          {chips.length ? (
             <div className="flex animate-fade-in flex-wrap gap-1.5 pb-2">
-              {preview.when ? (
-                <Chip icon={<IconClock className="h-3 w-3" />}>{preview.when}</Chip>
-              ) : null}
-              {preview.project ? (
-                <Chip icon={<IconFolder className="h-3 w-3" />}>{preview.project}</Chip>
-              ) : null}
-              {preview.tags.map((t) => (
-                <Chip key={t} icon={<IconTag className="h-3 w-3" />}>
-                  {t}
-                </Chip>
+              {chips.map(({ Icon, label }, i) => (
+                <span
+                  key={i}
+                  className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-1 text-[12px] font-medium text-accent"
+                >
+                  <Icon className="h-3 w-3" />
+                  {label}
+                </span>
               ))}
-              {preview.priority !== null ? (
-                <Chip icon={<IconFlag className="h-3 w-3" />}>
-                  {PRIORITY_META[preview.priority].short}
-                </Chip>
-              ) : null}
             </div>
           ) : null}
 
@@ -237,14 +234,5 @@ export function QuickAddSheet({
         onSaved={onAdded}
       />
     </>
-  );
-}
-
-function Chip({ icon, children }: { icon: React.ReactNode; children: React.ReactNode }) {
-  return (
-    <span className="inline-flex items-center gap-1 rounded-full bg-accent-soft px-2.5 py-1 text-[12px] font-medium text-accent">
-      {icon}
-      {children}
-    </span>
   );
 }

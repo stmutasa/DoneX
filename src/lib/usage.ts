@@ -8,7 +8,7 @@
 export interface UsageRow {
   /** local date key, YYYY-MM-DD */
   dateLocal: string;
-  /** "openai" | "anthropic" | "custom" */
+  /** The AIProviderKind that was asked, such as "openai". */
   provider: string;
   model: string;
   /** what the tokens were spent on: triage, briefing, chat… */

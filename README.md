@@ -1,16 +1,16 @@
 # DoneX
 
-Your AI-enabled task companion — tasks, notes, voice, and a daily plan, on your own server.
+Your AI-enabled task companion — tasks, notes, a sorted inbox and a morning briefing, on your own server.
 
-- **AI chat & voice assistant** that manages tasks for you
-- **Morning briefing** and a one-tap **day plan**
-- **Tasks** with projects, tags, subtasks, recurrence
+- **Tasks** with plain-English quick add, projects, tags, subtasks, recurrence
+- **A shared list and calendar** ("Ours"): your partner signs in with their own PIN and sees nothing else
+- **Morning briefing**, and a **weekly review** with streaks
 - **Keep-style notes & checklists**
 - **Unified inbox** with AI triage, fed by Gmail + an SMS webhook
 - **Google Calendar** awareness
 - **Push reminders**
-- **Weekly review** with streaks
-- **Installable PWA**, dark/light
+- **Installable PWA** that also works offline, dark/light
+- **AI chat, voice and nearby errands** — these three start switched off; turn them on in Settings → Features
 
 Next.js 15 (App Router, TypeScript, strict) + SQLite (`better-sqlite3`) + Tailwind CSS.
 Ships as a single Docker image with `output: "standalone"` — no external database, no
@@ -30,17 +30,32 @@ Open <http://localhost:3000>. First run creates your PIN.
 1. Push this repo to GitHub.
 2. Railway → New Project → **Deploy from GitHub repo**.
 3. Add a **Volume**, mount path `/data`.
-4. Service Variables: `DATA_DIR=/data`, `APP_URL=https://<your-domain>` (set this
-   after Railway assigns a domain — Settings → Networking → Generate Domain).
+4. Service Variables: `APP_URL=https://<your-domain>` (set this after Railway assigns
+   a domain — Settings → Networking → Generate Domain) and your AI key (next section).
+   Leave `DATA_DIR` out: the image already sets it to `/data`.
 5. Deploy, open the URL, create your PIN.
 
 > SQLite lives on the volume — run **one replica only**, don't scale horizontally.
 
+> Railway switches to a new version only once `/api/health` answers, and that needs a
+> database that opens, so a broken version never replaces a working one. If the
+> database file itself is ever damaged, no new version gets through either. Then open a
+> shell in the running service with [`railway ssh`](https://docs.railway.com/cli/ssh),
+> move `donex.db`, `donex.db-wal` and `donex.db-shm` out of `/data`, and restart it.
+> DoneX starts empty; once you have created a PIN, Settings → Backups still lists the
+> backups kept in `/data/backups`.
+
 ## Connect your AI
 
-Settings → AI Models: paste an OpenAI and/or Anthropic API key, then pick a model
-from the live list — or point at a custom OpenAI-compatible endpoint (OpenRouter,
-a local server, etc).
+The app reads AI keys from environment variables and never takes one itself. In Railway,
+open your DoneX service → **Variables** and add the ones you use: `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `CUSTOM_AI_API_KEY` for an OpenAI-compatible
+endpoint (OpenRouter, a local server, etc). Then press **Deploy**: Railway holds a
+changed variable back until you do. Locally, copy `.env.example` to `.env.local`
+and fill them in there, without the `#` in front.
+
+Then pick the provider, the model and a backup in Settings → AI models, and press
+**Save and test**.
 
 ## Install on your phone
 
@@ -51,8 +66,8 @@ a local server, etc).
 
 ## Google Calendar & Gmail
 
-Connect Google in Settings to see today's calendar events in your briefing/plan and
-to pull unread inbox mail into DoneX's inbox for AI triage.
+Connect Google in Settings to see today's calendar events on Today and in your
+briefing, and to pull unread inbox mail into DoneX's inbox for AI triage.
 
 Setup walkthrough: [docs/SETUP-GOOGLE.md](docs/SETUP-GOOGLE.md)
 
@@ -65,16 +80,25 @@ Setup walkthrough: [docs/SETUP-SMS.md](docs/SETUP-SMS.md)
 
 ## Voice
 
-Uses your browser's built-in speech recognition and system voices — no audio is
-sent to a third-party voice API. Works best in Chrome on Android. The Voice screen
-has a hands-free mode that keeps listening after the assistant replies.
+Walk mode (Settings → Features) uses your browser's own speech recognition and system
+voices. The browser may send what you say to its maker to turn it into text; Chrome
+sends it to Google. Works best in Chrome on Android. **Hands-free** keeps listening
+after each reply.
 
 ## Data & backup
 
-Settings → Data → **Export JSON** downloads a full backup.
-
-The SQLite database file lives at `$DATA_DIR/donex.db`. On Railway, that's on your
-mounted volume, so backups only need to grab that one file.
+- **Settings → Backups** saves everything each Sunday evening, on the server: tasks,
+  projects, notes, inbox, history, briefings, reviews, chats, triage lessons, token
+  usage, settings and the Google connection. **Download** one to keep a copy elsewhere,
+  and treat that file like a password. **Add from a file** puts it back on the list, and
+  from there you can restore it with or without its settings.
+- **Settings → Data → Export JSON** holds tasks, projects, notes, history and inbox only.
+  It is the only file **Import** reads.
+- **Copying the database by hand:** stop the app first. Copy `donex.db` from `$DATA_DIR`
+  together with `donex.db-wal` and `donex.db-shm` if they are there; the latest changes
+  can still be in the `-wal` file. Before you put files back, delete the old three, so an
+  old `-wal` never sits beside a restored `donex.db`. **Download** in Settings → Backups
+  is the easier way.
 
 ## Development
 
@@ -85,10 +109,14 @@ mounted volume, so backups only need to grab that one file.
 | `npm run start` | Run the production build locally |
 | `npm test` | Run the test suite (Vitest) |
 
+How the code is laid out: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+
 ## Security notes
 
-- Single-user PIN, scrypt-hashed, with rate-limited login attempts.
-- AI provider keys and Google credentials are stored server-side in SQLite and
-  never sent to the client — the Settings API only returns masked presence markers.
+- Two PINs, yours and your partner's, scrypt-hashed, with rate-limited login attempts.
+  Your partner's opens the shared list and nothing else.
+- AI provider keys come only from environment variables. Google credentials are stored
+  in the SQLite database. Settings shows only whether a key or secret is set and its last
+  four characters. A downloaded backup does hold the Google ones.
 - Sessions use an httpOnly cookie.
 - Put DoneX behind HTTPS — Railway does this for you automatically.

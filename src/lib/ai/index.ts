@@ -1,30 +1,29 @@
 /**
- * DoneX AI facade — the ONLY module the rest of the server imports for AI.
- *
- * CONTRACT (implemented in this directory; signatures are frozen — the
- * scheduler, API routes and UI depend on them exactly as declared):
+ * What the scheduler and the API routes ask of the AI. Which provider and
+ * model answer, and how a failed call is handled, stays inside this folder
+ * (provider.ts holds the few parts others need).
  *
  *  - runChatTurn(input): ReadableStream of SSE bytes following ChatStreamEvent
- *  - generateBriefing / generateWeeklyReview: cached per
- *    key unless force; persist via briefings/plans/reviews repos
- *  - triageInboxItem: fills item.suggestion via the utility model
- *  - listModels / testProvider: live model registry per provider
- *  - aiConfigured(): true when the active provider has a key
+ *  - generateBriefing / generateWeeklyReview: cached per day or week unless
+ *    force; persist via the briefings and reviews repos
+ *  - triageInboxItem: fills item.suggestion
+ *  - listModels / testProvider: what each provider offers right now
+ *  - aiConfigured(): true when the active provider, or the backup, has a key
  *  - autoPickModelIfNeeded(): choose newest sensible model when unset
  */
-export type { ChatTurnInput } from "@/lib/ai/chat";
-
 export { runChatTurn } from "@/lib/ai/chat";
 
 export {
+  briefingFailure,
   generateBriefing,
   generateJointDigest,
   generateWeekAhead,
+  viewpointNames,
   generateTaskBreakdown,
   generateWeeklyReview,
   expireStaleInbox,
-  sweepAutoDismissable,
   triageInboxItem,
+  triageItems,
 } from "@/lib/ai/generate";
 
 export {

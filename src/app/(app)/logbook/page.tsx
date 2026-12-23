@@ -1,104 +1,62 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { useSWRConfig } from "swr";
-import { ApiError, logbookApi, matchKey, tasksApi } from "@/lib/api";
-import type { LogbookDay, Task } from "@/lib/types";
-import { dayHeading, timeLabel } from "@/lib/format";
+import { useState } from "react";
+import useSWR, { useSWRConfig } from "swr";
+import { ApiError, fetcher, keys, logbookApi, matchKey } from "@/lib/api";
+import type { LogbookDay } from "@/lib/types";
+import { dayHeading, onThisClock, timeLabel } from "@/lib/format";
 import { cn } from "@/lib/utils";
 import { Page } from "@/components/shell/Page";
-import { EmptyState, PageHeader, SkeletonRows } from "@/components/ui/Misc";
+import { Button } from "@/components/ui/Button";
+import { EmptyState, LoadFailed, PageHeader, SkeletonRows } from "@/components/ui/Misc";
 import { useToast } from "@/components/ui/Toast";
 import { IconCheck } from "@/components/ui/icons";
 
-/** Entries are keyed by task + moment, since a repeat is logged many times. */
-const entryKey = (taskId: string, completedAt: string) => `${taskId}-${completedAt}`;
+/** "Show older" goes three times further back each time. */
+const FIRST_DAYS = 60;
 
-type Unlogged = { removed: boolean; task: Task | null; reopened: boolean };
-
-/** Take exactly this entry out of the log on the server. */
-async function unlog(id: string): Promise<Unlogged> {
-  let res: Response;
-  try {
-    res = await fetch(`/api/logbook?id=${encodeURIComponent(id)}`, {
-      method: "DELETE",
-      credentials: "same-origin",
-    });
-  } catch {
-    throw new ApiError("You’re offline — this change needs a connection", 0);
-  }
-  const data = (await res.json().catch(() => null)) as (Unlogged & { error?: string }) | null;
-  if (!res.ok || !data) {
-    throw new ApiError(data?.error ?? `Something went wrong (${res.status})`, res.status);
-  }
-  return data;
-}
+/** Days off screen are laid out only when scrolled to; this is their height. */
+const dayStyle = (rows: number) => ({
+  contentVisibility: "auto" as const,
+  containIntrinsicSize: `auto ${20 + rows * 56}px`,
+});
 
 export default function LogbookPage() {
   const toast = useToast();
-  const { mutate } = useSWRConfig();
-  const [days, setDays] = useState<LogbookDay[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
+  const { mutate: globalMutate } = useSWRConfig();
+  const [span, setSpan] = useState(FIRST_DAYS);
+  const { data, isLoading, mutate } = useSWR<{ days: LogbookDay[]; more: boolean }>(
+    keys.logbook(span),
+    fetcher,
+    { keepPreviousData: true },
+  );
   const [busy, setBusy] = useState<string | null>(null);
-
-  useEffect(() => {
-    let cancelled = false;
-    logbookApi
-      .list(60)
-      .then((res) => {
-        if (cancelled) return;
-        setDays(res.days.filter((d) => d.entries.length > 0));
-      })
-      .catch((err: unknown) => {
-        if (cancelled) return;
-        setError(err instanceof Error ? err.message : "Could not load your logbook");
-      })
-      .finally(() => {
-        if (!cancelled) setLoading(false);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, []);
-
-  const dropEntry = (taskId: string, completedAt: string) =>
-    setDays((prev) =>
-      prev
-        .map((d) => ({
-          ...d,
-          entries: d.entries.filter((e) => entryKey(e.taskId, e.completedAt) !== entryKey(taskId, completedAt)),
-        }))
-        .filter((d) => d.entries.length > 0),
-    );
 
   /**
    * Untick a logged completion. Exactly the tapped entry leaves the log; a
    * one-off it left done goes back on the open list, a repeat keeps its date.
    */
-  const restore = async (entry: LogbookDay["entries"][number]) => {
-    const { taskId, title, completedAt } = entry;
-    const key = entryKey(taskId, completedAt);
+  const restore = async ({ id, title }: LogbookDay["entries"][number]) => {
     if (busy) return;
-    setBusy(key);
+    setBusy(id);
     try {
-      let task: Task | null;
-      let reopened: boolean;
-      if (entry.id) {
-        ({ task, reopened } = await unlog(entry.id));
-      } else {
-        // An entry from an older cached copy of the log names no id.
-        const res = await tasksApi.complete(taskId, false);
-        task = res.task;
-        reopened = res.task.status === "open" && !res.task.recurrence;
-      }
-      dropEntry(taskId, completedAt);
-      void mutate(matchKey("/api/tasks", "/api/stats"));
+      const { task, reopened } = await logbookApi.remove(id);
+      // The row goes at once. While older days are still loading, `data` is what's on screen.
+      void mutate(
+        (d = data) =>
+          d && {
+            ...d,
+            days: d.days
+              .map((day) => ({ ...day, entries: day.entries.filter((e) => e.id !== id) }))
+              .filter((day) => day.entries.length > 0),
+          },
+      );
+      void globalMutate(matchKey("/api/tasks", "/api/stats"));
       toast.success(
         task?.recurrence
           ? `Removed from the log — “${title}” keeps its next date`
           : reopened
-            ? `“${title}” is back on your list`
+            ? `“${title}” is ${task?.parentId ? "open again" : "back on your list"}`
             : "Removed from the log",
       );
     } catch (err) {
@@ -117,26 +75,22 @@ export default function LogbookPage() {
     <Page>
       <PageHeader
         title="Logbook"
-        subtitle="Everything you’ve finished, day by day. Tap a tick to put one back."
+        subtitle="What you’ve finished outside your projects, day by day. Tap a tick to put one back."
       />
 
-      {error && !loading ? (
-        <p className="mb-4 rounded-2xl border border-danger/30 bg-danger/10 p-3.5 text-[13px] leading-relaxed text-danger">
-          {error}
-        </p>
-      ) : null}
-
-      {loading ? (
+      {isLoading && !data ? (
         <SkeletonRows rows={5} />
-      ) : days.length === 0 ? (
+      ) : !data ? (
+        <LoadFailed what="your logbook" onRetry={() => void mutate()} />
+      ) : data.days.length === 0 && !data.more ? (
         <EmptyState
           emoji="🌱"
           title="Nothing completed yet"
           message="Finished tasks will build your history here."
         />
       ) : (
-        days.map((day) => (
-          <section key={day.dateLocal} className="mb-6">
+        onThisClock(data.days).map((day) => (
+          <section key={day.dateLocal} className="mb-6" style={dayStyle(day.entries.length)}>
             <div className="mb-2 flex items-center gap-2 px-1">
               <h2 className="text-[12px] font-semibold uppercase tracking-[0.08em] text-muted">
                 {dayHeading(day.dateLocal)}
@@ -145,41 +99,44 @@ export default function LogbookPage() {
             </div>
 
             <ul className="space-y-1.5">
-              {day.entries.map((entry) => {
-                const key = entryKey(entry.taskId, entry.completedAt);
-                return (
-                  <li
-                    key={key}
-                    className={cn(
-                      "flex min-h-[44px] items-center gap-3 rounded-2xl border border-stroke bg-elev px-3 py-2.5 transition-opacity",
-                      busy === key && "opacity-50",
-                    )}
+              {day.entries.map((entry) => (
+                <li
+                  key={entry.id}
+                  className={cn(
+                    "flex min-h-[44px] items-center gap-3 rounded-2xl border border-stroke bg-elev px-3 py-2.5 transition-opacity",
+                    busy === entry.id && "opacity-50",
+                  )}
+                >
+                  <button
+                    type="button"
+                    onClick={() => void restore(entry)}
+                    disabled={busy !== null}
+                    aria-label={`Restore “${entry.title}” to your list`}
+                    title="Put this back on your list"
+                    className="group -m-2 grid h-11 w-11 shrink-0 place-items-center rounded-full"
                   >
-                    <button
-                      type="button"
-                      onClick={() => void restore(entry)}
-                      disabled={busy !== null}
-                      aria-label={`Restore “${entry.title}” to your list`}
-                      title="Put this back on your list"
-                      className="group -m-2 grid h-11 w-11 shrink-0 place-items-center rounded-full"
-                    >
-                      <span className="grid h-[22px] w-[22px] place-items-center rounded-full bg-sunrise text-on-accent transition-colors group-hover:bg-transparent group-hover:text-transparent group-hover:ring-2 group-hover:ring-inset group-hover:ring-stroke-strong">
-                        <IconCheck className="h-3 w-3" strokeWidth={3} />
-                      </span>
-                    </button>
-                    <span className="min-w-0 flex-1 text-[15px] leading-snug text-ink">
-                      {entry.title}
+                    <span className="grid h-[22px] w-[22px] place-items-center rounded-full bg-sunrise text-on-accent transition-colors group-hover:bg-transparent group-hover:text-transparent group-hover:ring-2 group-hover:ring-inset group-hover:ring-stroke-strong">
+                      <IconCheck className="h-3 w-3" strokeWidth={3} />
                     </span>
-                    <span className="shrink-0 text-[12px] text-faint">
-                      {timeLabel(entry.completedAt)}
-                    </span>
-                  </li>
-                );
-              })}
+                  </button>
+                  <span className="min-w-0 flex-1 text-[15px] leading-snug text-ink">
+                    {entry.title}
+                  </span>
+                  <span className="shrink-0 text-[12px] text-faint">
+                    {timeLabel(entry.completedAt)}
+                  </span>
+                </li>
+              ))}
             </ul>
           </section>
         ))
       )}
+
+      {data?.more ? (
+        <Button block loading={isLoading} onClick={() => setSpan((d) => d * 3)}>
+          Show older
+        </Button>
+      ) : null}
     </Page>
   );
 }

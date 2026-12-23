@@ -8,7 +8,7 @@
  */
 import { TZDate } from "@date-fns/tz";
 import { format } from "date-fns";
-import { localDateKey } from "@/lib/utils";
+import { daysUntil } from "@/lib/deadline";
 
 function toDate(value: string | Date): Date {
   return typeof value === "string" ? new Date(value) : value;
@@ -21,20 +21,6 @@ export function runtimeZone(): string {
   } catch {
     return "UTC";
   }
-}
-
-function dayNumber(key: string): number {
-  const [y, m, d] = key.split("-").map(Number);
-  return Date.UTC(y, m - 1, d) / 86_400_000;
-}
-
-/** Calendar days from today to `value`, both read in tz: 0 today, 1 tomorrow, -1 yesterday. */
-export function calendarDaysUntil(
-  value: string | Date,
-  tz: string,
-  now: Date = new Date(),
-): number {
-  return Math.round(dayNumber(localDateKey(value, tz)) - dayNumber(localDateKey(now, tz)));
 }
 
 /** "3:00 PM", on the wall clock in tz. */
@@ -55,7 +41,7 @@ export function isOverdueIn(
   if (!dueAt) return false;
   const d = new Date(dueAt);
   if (Number.isNaN(d.getTime())) return false;
-  if (allDay) return calendarDaysUntil(d, tz, now) < 0;
+  if (allDay) return daysUntil(d, tz, now) < 0;
   return d.getTime() < now.getTime();
 }
 
@@ -72,7 +58,7 @@ export function dueLabelIn(
   if (!dueAt) return "";
   const d = new Date(dueAt);
   if (Number.isNaN(d.getTime())) return "";
-  const dayDiff = calendarDaysUntil(d, tz, now);
+  const dayDiff = daysUntil(d, tz, now);
 
   if (isOverdueIn(dueAt, allDay, tz, now)) {
     const behind = -dayDiff;

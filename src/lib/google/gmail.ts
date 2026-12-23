@@ -1,17 +1,21 @@
 /**
- * Gmail scan (REST v1): recent unread primary-inbox mail → inbox items,
- * auto-triaged when the AI engine is configured.
+ * Gmail scan (REST v1): recent unread mail → inbox items, auto-triaged when
+ * the AI engine is configured.
  */
 import "server-only";
 import { googleApiError, googleFetch, isGoogleConnected, GOOGLE_NOT_CONNECTED } from "@/lib/google/oauth";
 import { inboxRepo, settingsRepo } from "@/lib/db/repos";
-import { aiConfigured, triageInboxItem } from "@/lib/ai";
+import { aiConfigured, triageItems } from "@/lib/ai";
 import { mapLimit, nowIso } from "@/lib/utils";
 import { DEFAULT_GMAIL_QUERY } from "@/lib/google/queries";
+import { snippetText } from "@/lib/google/snippet";
 import type { GmailScanState } from "@/lib/types";
 
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
-const MAX_RESULTS = 25;
+/** How far back a scan looks, and how much of what is new it takes in. After a
+ *  gap (Google disconnected, a holiday) the hourly scans catch up from there. */
+const MAX_RESULTS = 100;
+const MAX_NEW = 25;
 
 function gmailQuery(): string {
   return settingsRepo.getApp().google.gmailQuery.trim() || DEFAULT_GMAIL_QUERY;
@@ -75,6 +79,11 @@ function recordScan(state: GmailScanState): void {
   settingsRepo.setKV(SCAN_STATE_KEY, JSON.stringify(state));
 }
 
+/** A new connection: what the old one's last scan said no longer holds. */
+export function forgetLastScan(): void {
+  settingsRepo.setKV(SCAN_STATE_KEY, "");
+}
+
 /**
  * Ingests new messages into the inbox. Returns how many items were created.
  * The outcome is recorded either way — hourly scheduler scans fail with nobody
@@ -107,14 +116,8 @@ async function runScan(
   const ids = (list.messages ?? []).map((m) => m.id).filter((id): id is string => !!id);
   if (ids.length === 0) return { matched: 0, created: 0 };
 
-  const known = new Set(
-    inboxRepo
-      .list({ status: "all" })
-      .map((item) => item.externalId)
-      .filter((id): id is string => !!id)
-  );
-
-  const fresh = ids.filter((id) => !known.has(`gmail:${id}`));
+  // Newest first, as Gmail lists them.
+  const fresh = ids.filter((id) => !inboxRepo.has(`gmail:${id}`)).slice(0, MAX_NEW);
 
   // Fetch message metadata concurrently — serial fetches plus serial AI triage
   // was slow enough to trip client request timeouts on a first-ever scan.
@@ -125,7 +128,7 @@ async function runScan(
 
     const message = (await res.json()) as GmailMessage;
     const subject = headerValue(message, "Subject") || "(no subject)";
-    const snippet = (message.snippet ?? "").trim();
+    const snippet = snippetText(message.snippet);
     const content = `${subject}${snippet ? ` — ${snippet}` : ""}`.trim().slice(0, 500);
 
     const item = inboxRepo.create({
@@ -144,7 +147,7 @@ async function runScan(
 
   if (triage && createdIds.length > 0 && aiConfigured()) {
     // Best-effort, bounded concurrency; failures leave the item untriaged.
-    await mapLimit(createdIds, 2, (itemId) => triageInboxItem(itemId));
+    await triageItems(createdIds);
   }
 
   return { matched: ids.length, created: createdIds.length };

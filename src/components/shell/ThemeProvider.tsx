@@ -2,7 +2,6 @@
 
 import { createContext, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
-import { settingsApi } from "@/lib/api";
 
 export type ThemeChoice = "system" | "light" | "dark";
 const STORAGE_KEY = "donex-theme";
@@ -20,17 +19,30 @@ function apply(choice: ThemeChoice): "light" | "dark" {
     typeof window !== "undefined" && window.matchMedia("(prefers-color-scheme: dark)").matches;
   const dark = choice === "dark" || (choice === "system" && prefersDark);
   document.documentElement.setAttribute("data-theme", dark ? "dark" : "light");
+  // The phone's status bar follows the app, not the system.
+  let bar = document.querySelector<HTMLMetaElement>('meta[name="theme-color"]');
+  if (!bar) {
+    bar = document.head.appendChild(document.createElement("meta"));
+    bar.name = "theme-color";
+  }
+  bar.content = dark ? "#0b0e13" : "#f7f5f1";
   return dark ? "dark" : "light";
 }
 
+/** Each device has its own theme: a phone in the dark and a bright desktop differ. */
 export function ThemeProvider({ children }: { children: ReactNode }) {
   const [theme, setThemeState] = useState<ThemeChoice>("system");
   const [resolved, setResolved] = useState<"light" | "dark">("dark");
 
   useEffect(() => {
-    const stored = (localStorage.getItem(STORAGE_KEY) as ThemeChoice | null) ?? "system";
-    setThemeState(stored);
-    setResolved(apply(stored));
+    let picked: ThemeChoice = "system";
+    try {
+      picked = (localStorage.getItem(STORAGE_KEY) as ThemeChoice | null) ?? "system";
+    } catch {
+      /* private mode */
+    }
+    setThemeState(picked);
+    setResolved(apply(picked));
   }, []);
 
   useEffect(() => {
@@ -49,7 +61,6 @@ export function ThemeProvider({ children }: { children: ReactNode }) {
     } catch {
       /* private mode */
     }
-    void settingsApi.patch({ theme: next }).catch(() => undefined);
   }, []);
 
   const value = useMemo<ThemeApi>(() => ({ theme, resolved, setTheme }), [theme, resolved, setTheme]);

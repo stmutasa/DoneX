@@ -9,12 +9,15 @@ export async function GET(req: NextRequest) {
   const gate = await requireOwner();
   if (gate) return gate;
 
-  const days = clamp(Number(req.nextUrl.searchParams.get("days")) || 30, 1, 365);
+  const days = clamp(Number(req.nextUrl.searchParams.get("days")) || 60, 1, 3650);
   const tz = settingsRepo.getApp().tz;
   const today = localDateKey(new Date(), tz);
   const from = addDaysToDateKey(today, -(days - 1));
 
-  return NextResponse.json({ days: completionsRepo.logbook(from, today) });
+  return NextResponse.json({
+    days: completionsRepo.logbook(from, today),
+    more: completionsRepo.loggedBefore(from),
+  });
 }
 
 /** Take the one entry that was tapped back out of the log (?id=<entry id>). */

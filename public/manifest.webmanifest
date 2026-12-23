@@ -24,12 +24,6 @@
       "short_name": "New task",
       "url": "/today?quick=1",
       "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
-    },
-    {
-      "name": "Voice",
-      "short_name": "Voice",
-      "url": "/voice",
-      "icons": [{ "src": "/icons/icon-192.png", "sizes": "192x192" }]
     }
   ]
 }

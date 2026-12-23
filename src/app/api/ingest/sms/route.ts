@@ -5,8 +5,8 @@
 import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
+import { tokenMatches } from "@/lib/auth";
 import { inboxRepo, settingsRepo } from "@/lib/db/repos";
-import { aiConfigured, triageInboxItem } from "@/lib/ai";
 import { parseIngestPayload } from "@/lib/ingest";
 
 export const dynamic = "force-dynamic";
@@ -45,25 +45,18 @@ export async function POST(request: NextRequest) {
   const { from, body, receivedAt } = parsed.data;
   const received = parseDate(receivedAt);
   const minuteKey = new Date(Math.floor(received.getTime() / 60_000) * 60_000).toISOString();
-  const externalId = `sms:${sha1(`${from}|${body}|${minuteKey}`)}`;
 
   const item = inboxRepo.create({
     source: "sms",
-    externalId,
+    externalId: `sms:${sha1(`${from}|${body}|${minuteKey}`)}`,
     fromLabel: from.slice(0, 120),
-    content: body.slice(0, 1000),
+    content: body.slice(0, 4000), // as much as triage reads
     receivedAt: received.toISOString(),
   });
   if (!item) return NextResponse.json({ ok: true, deduped: true });
 
-  if (aiConfigured()) {
-    try {
-      await triageInboxItem(item.id);
-    } catch {
-      // triage is best-effort — the item is already captured
-    }
-  }
-
+  // The scheduler sorts it with the other texts (runTextTriage): the phone
+  // shouldn't wait for a model, and texts sorted together cost far less.
   return NextResponse.json({ ok: true, id: item.id });
 }
 
@@ -75,10 +68,4 @@ function parseDate(value: string | undefined): Date {
 
 function sha1(value: string): string {
   return crypto.createHash("sha1").update(value).digest("hex");
-}
-
-function tokenMatches(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }

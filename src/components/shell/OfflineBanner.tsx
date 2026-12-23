@@ -76,6 +76,16 @@ export function OfflineBanner() {
     };
   }, [runSync]);
 
+  // A change can be queued while the phone counts as online (one dropped
+  // request, or an edit waiting behind one): send it in a moment rather than
+  // at the next minute. A try that fails leaves the count as it was, so this
+  // doesn't loop.
+  useEffect(() => {
+    if (!online || pending === 0) return;
+    const t = window.setTimeout(() => void runSync(), 3_000);
+    return () => window.clearTimeout(t);
+  }, [online, pending, runSync]);
+
   // Once the shell learns who is signed in (or someone else signs in), that
   // role's waiting changes can go.
   useEffect(() => {
@@ -87,7 +97,7 @@ export function OfflineBanner() {
   return (
     <div
       role="status"
-      className="sticky top-0 z-30 border-b border-stroke bg-elev px-4 py-2 text-center text-[13px] font-medium text-warn"
+      className="sticky top-[env(safe-area-inset-top,0px)] z-30 border-b border-stroke bg-elev px-4 py-2 text-center text-[13px] font-medium text-warn"
     >
       {!online
         ? pending > 0

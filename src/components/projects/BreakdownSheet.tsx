@@ -41,11 +41,14 @@ export function BreakdownSheet({
   const [proposals, setProposals] = useState<Proposal[] | null>(null);
   const [needsAi, setNeedsAi] = useState(false);
   const textRef = useRef<HTMLTextAreaElement>(null);
+  /** Counts openings: an answer meant for a sheet since closed is ignored. */
+  const session = useRef(0);
 
   useAutoGrow(textRef, text, 320);
 
   useEffect(() => {
     if (!open) return;
+    session.current += 1;
     setText("");
     setProposals(null);
     setGenerating(false);
@@ -56,10 +59,12 @@ export function BreakdownSheet({
   const generate = async () => {
     const value = text.trim();
     if (!value) return;
+    const mine = session.current;
     setGenerating(true);
     setNeedsAi(false);
     try {
       const { drafts } = await projectsApi.breakdown(projectId, value);
+      if (session.current !== mine) return;
       if (drafts.length === 0) {
         toast.error("Couldn’t find anything actionable in that text");
         setProposals(null);
@@ -67,10 +72,11 @@ export function BreakdownSheet({
         setProposals(drafts.map((draft) => ({ draft, keep: true })));
       }
     } catch (err) {
+      if (session.current !== mine) return;
       if (err instanceof ApiError && err.status === 409) setNeedsAi(true);
       else toast.error(err instanceof Error ? err.message : "Could not break that down");
     } finally {
-      setGenerating(false);
+      if (session.current === mine) setGenerating(false);
     }
   };
 
@@ -78,29 +84,29 @@ export function BreakdownSheet({
 
   const addAll = async () => {
     if (kept.length === 0) return;
+    const mine = session.current;
     setAdding(true);
-    let added = 0;
-    try {
-      // Through the normal task API one by one, in paragraph order — so
-      // validation, dueKind handling and the offline outbox all apply.
-      for (const p of kept) {
-        try {
-          await tasksApi.create(p.draft);
-          added += 1;
-        } catch (err) {
-          toast.error(
-            err instanceof Error ? `“${p.draft.title}”: ${err.message}` : "One task failed",
-          );
-        }
+    const failed: Proposal[] = [];
+    // Through the normal task API one by one, in paragraph order — so
+    // validation, dueKind handling and the offline outbox all apply.
+    for (const p of kept) {
+      try {
+        await tasksApi.create(p.draft);
+      } catch (err) {
+        failed.push(p);
+        toast.error(err instanceof Error ? `“${p.draft.title}”: ${err.message}` : "One task failed");
       }
-      if (added > 0) {
-        void mutate(matchKey("/api/tasks", "/api/stats", "/api/tags", "/api/projects"));
-        toast.success(`Added ${added} task${added === 1 ? "" : "s"} to ${projectName}`);
-        onClose();
-      }
-    } finally {
-      setAdding(false);
     }
+    const added = kept.length - failed.length;
+    if (added > 0) {
+      void mutate(matchKey("/api/tasks", "/api/stats", "/api/tags", "/api/projects"));
+      toast.success(`Added ${added} task${added === 1 ? "" : "s"} to ${projectName}`);
+    }
+    if (session.current !== mine) return;
+    setAdding(false);
+    // What failed stays to try again, without what is already in.
+    if (failed.length) setProposals(failed);
+    else onClose();
   };
 
   const toggle = (index: number) =>
@@ -150,7 +156,7 @@ export function BreakdownSheet({
     >
       {needsAi ? (
         <p className="mb-3 rounded-2xl border border-stroke bg-sunken px-3.5 py-3 text-[13px] leading-relaxed text-muted">
-          This needs an AI model — add a provider key in Settings → AI model first.
+          This needs an AI model. Settings → AI models shows how to add a key in Railway.
         </p>
       ) : null}
 

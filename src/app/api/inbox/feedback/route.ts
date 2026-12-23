@@ -8,7 +8,7 @@ export const dynamic = "force-dynamic";
 export async function GET() {
   const gate = await requireOwner();
   if (gate) return gate;
-  return NextResponse.json({ lessons: feedbackRepo.list(50) });
+  return NextResponse.json({ lessons: feedbackRepo.list() });
 }
 
 const deleteSchema = z.object({ id: z.string().min(1) });

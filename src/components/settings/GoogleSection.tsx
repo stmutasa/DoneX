@@ -17,6 +17,7 @@ import {
   Accordion,
   CopyField,
   Divider,
+  SavedInput,
   SettingsCard,
   Steps,
   maskPlaceholder,
@@ -42,6 +43,12 @@ const CONNECT_ERRORS = new Map<string, string>([
 ]);
 const CONNECT_FAILED = "Google connection failed — check your client id and secret.";
 
+const EXPIRED = {
+  title: "The Google connection expired",
+  fix: "Reconnect below. Publishing your app (Audience → Publish) stops this recurring every 7 days.",
+  link: "https://console.cloud.google.com/auth/audience",
+};
+
 /** Turns Google's wording into the actual thing to go and fix. */
 function explainGoogleError(message: string): { title: string; fix: string; link?: string } | null {
   const m = message.toLowerCase();
@@ -59,13 +66,7 @@ function explainGoogleError(message: string): { title: string; fix: string; link
       link: "https://console.cloud.google.com/auth/scopes",
     };
   }
-  if (m.includes("expired") || m.includes("invalid_grant")) {
-    return {
-      title: "The Google connection expired",
-      fix: "Reconnect below. Publishing your app (Audience → Publish) stops this recurring every 7 days.",
-      link: "https://console.cloud.google.com/auth/audience",
-    };
-  }
+  if (m.includes("expired") || m.includes("invalid_grant")) return EXPIRED;
   return null;
 }
 
@@ -75,10 +76,11 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
   const confirm = useConfirm();
   const { data: status, mutate: mutateStatus } = useSWR<GoogleStatus>(keys.googleStatus(), fetcher);
 
-  const [clientId, setClientId] = useState(settings.google.clientId);
   const [secretDraft, setSecretDraft] = useState("");
   const [mapsDraft, setMapsDraft] = useState("");
-  const [queryDraft, setQueryDraft] = useState(settings.google.gmailQuery);
+  /** The Gmail search while it is being changed; otherwise the saved one shows. */
+  const [queryDraft, setQueryDraft] = useState<string | null>(null);
+  const query = queryDraft ?? settings.google.gmailQuery;
   const [origin, setOrigin] = useState("");
   const [scanning, setScanning] = useState(false);
 
@@ -137,7 +139,10 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
       title="Google"
       description="Pull in today’s calendar and let Gmail feed your inbox."
     >
-      <Accordion title="Set up Google credentials" defaultOpen={!status?.configured}>
+      <Accordion
+        title="Set up Google credentials"
+        defaultOpen={!(settings.google.clientId && settings.google.clientSecret.set)}
+      >
         <Steps
           items={[
             <>Open the Google Cloud console and create (or pick) a project.</>,
@@ -145,7 +150,7 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
             <>Configure the OAuth consent screen as <strong className="text-ink">External</strong>, then add yourself as a test user.</>,
             <>Create an OAuth client ID of type <strong className="text-ink">Web application</strong>.</>,
             <>Paste the redirect URI below into <strong className="text-ink">Authorised redirect URIs</strong>.</>,
-            <>Copy the client id and secret into the fields below and hit Connect.</>,
+            <>Paste the client ID and the secret below, tap Save secret, then Connect Google.</>,
           ]}
         />
         <CopyField label="Redirect URI" value={redirectUri} />
@@ -159,15 +164,15 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
         </a>
       </Accordion>
 
-      <Input
+      <SavedInput
         label="Client ID"
-        value={clientId}
+        value={settings.google.clientId}
         placeholder="1234-abc.apps.googleusercontent.com"
-        onChange={(e) => setClientId(e.target.value)}
-        onBlur={async () => {
-          if (clientId === settings.google.clientId) return;
+        onSave={async (clientId) => {
+          const ok = await patch({ google: { clientId } });
           // Connect enables off /api/google/status, which the settings save doesn't refresh.
-          if (await patch({ google: { clientId } })) void mutateStatus();
+          if (ok) void mutateStatus();
+          return ok;
         }}
       />
 
@@ -246,7 +251,7 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
             </p>
             <Input
               label="Gmail search"
-              value={queryDraft}
+              value={query}
               placeholder={DEFAULT_GMAIL_QUERY}
               onChange={(e) => setQueryDraft(e.target.value)}
             />
@@ -254,8 +259,12 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
               <Button
                 size="sm"
                 variant="primary"
-                disabled={queryDraft.trim() === settings.google.gmailQuery.trim()}
-                onClick={() => void patch({ google: { gmailQuery: queryDraft.trim() } }, "Search saved")}
+                disabled={query.trim() === settings.google.gmailQuery.trim()}
+                onClick={async () => {
+                  if (await patch({ google: { gmailQuery: query.trim() } }, "Search saved")) {
+                    setQueryDraft(null);
+                  }
+                }}
               >
                 Save search
               </Button>
@@ -265,7 +274,7 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
                   variant="ghost"
                   onClick={async () => {
                     if (await patch({ google: { gmailQuery: "" } }, "Back to the default")) {
-                      setQueryDraft("");
+                      setQueryDraft(null);
                     }
                   }}
                 >
@@ -275,21 +284,41 @@ export function GoogleSection({ settings, mutate }: SectionProps) {
             </div>
             <p className="text-[12.5px] text-faint">
               Try <span className="font-mono">in:inbox newer_than:30d</span> to include mail you’ve
-              already read, or add <span className="font-mono">-category:promotions</span> to skip
-              marketing.
+              already read. The default leaves out what Gmail files under Promotions and Social.
             </p>
           </Accordion>
         </div>
       ) : (
-        <Button
-          variant="primary"
-          disabled={!status?.configured}
-          onClick={() => {
-            window.location.href = "/api/google/connect";
-          }}
-        >
-          {status?.configured ? "Connect Google" : "Add credentials first"}
-        </Button>
+        <div className="space-y-3">
+          {status?.expired ? (
+            <Notice
+              tone="warn"
+              title={EXPIRED.title}
+              body={`Until you reconnect, your calendar, trips and Gmail import are paused. ${EXPIRED.fix}`}
+              link={EXPIRED.link}
+            />
+          ) : null}
+          <div className="flex flex-wrap gap-2">
+            <Button
+              variant="primary"
+              disabled={!status?.configured}
+              onClick={() => {
+                window.location.href = "/api/google/connect";
+              }}
+            >
+              {!status || status.configured
+                ? status?.expired
+                  ? "Reconnect Google"
+                  : "Connect Google"
+                : "Add credentials first"}
+            </Button>
+            {status?.expired ? (
+              <Button variant="ghost" onClick={() => void disconnect()}>
+                Stop using Google
+              </Button>
+            ) : null}
+          </div>
+        </div>
       )}
 
       <Divider />
@@ -340,8 +369,8 @@ function ScopeChip({ label, granted }: { label: string; granted: boolean }) {
     <span
       className={
         granted
-          ? "inline-flex items-center gap-1 rounded-full bg-ok/12 px-2.5 py-1 text-[12px] font-medium text-ok"
-          : "inline-flex items-center gap-1 rounded-full bg-danger/12 px-2.5 py-1 text-[12px] font-medium text-danger"
+          ? "inline-flex items-center gap-1 rounded-full bg-ok/15 px-2.5 py-1 text-[12px] font-medium text-ok"
+          : "inline-flex items-center gap-1 rounded-full bg-danger/15 px-2.5 py-1 text-[12px] font-medium text-danger"
       }
     >
       {granted ? "✓" : "✕"} {label}
@@ -373,22 +402,13 @@ function ScanStatus({ scan, enabled }: { scan: GmailScanState; enabled: boolean 
     );
   }
   if (!scan.at) return null;
-  // matched === 0 means the search itself came back empty — a very different
-  // problem from "found mail, already imported it".
-  if (scan.matched === 0) {
-    return (
-      <Notice
-        tone="warn"
-        title="The last scan matched no mail"
-        body="Your Gmail search returned nothing. Widen it below — for example drop is:unread, or stretch newer_than to 30d."
-        detail={scan.query || undefined}
-      />
-    );
-  }
   return (
     <p className="text-[13px] text-muted">
-      Last scan {relativeTime(scan.at)} · {scan.matched} matched ·{" "}
-      {scan.created > 0 ? `${scan.created} new` : "all already imported"}
+      Last scan {relativeTime(scan.at)} ·{" "}
+      {/* An empty search is a different thing from mail that is already here. */}
+      {scan.matched === 0
+        ? "no unread mail matched. Expecting some? Widen the search below."
+        : `${scan.matched} matched · ${scan.created > 0 ? `${scan.created} new` : "all already imported"}`}
     </p>
   );
 }

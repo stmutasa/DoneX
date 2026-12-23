@@ -3,12 +3,12 @@
 import { useState } from "react";
 import { useSearchParams } from "next/navigation";
 import useSWR from "swr";
-import { motion } from "framer-motion";
 import { ApiError, assistantApi, fetcher, keys } from "@/lib/api";
 import type { StatsSummary, WeeklyReview } from "@/lib/types";
-import { weekRangeLabel } from "@/lib/format";
+import { keyToDate, longDateLine, weekRangeLabel } from "@/lib/format";
 import { Page } from "@/components/shell/Page";
-import { PageHeader, Skeleton } from "@/components/ui/Misc";
+import { LoadFailed, PageHeader, Skeleton } from "@/components/ui/Misc";
+import { useToast } from "@/components/ui/Toast";
 import { Button, IconButton } from "@/components/ui/Button";
 import { IconRefresh, IconSparkles } from "@/components/ui/icons";
 import { AiNudge } from "@/components/today/AiNudge";
@@ -22,19 +22,27 @@ export default function ReviewPage() {
   const linkedWeek = /^\d{4}-W\d{2}$/.test(weekParam) ? weekParam : null;
   const reviewKey = linkedWeek ? `${keys.review()}?week=${linkedWeek}` : keys.review();
 
-  const { data: stats, isLoading: statsLoading } = useSWR<StatsSummary>(keys.stats(), fetcher);
+  const {
+    data: stats,
+    error: statsError,
+    mutate: mutateStats,
+  } = useSWR<StatsSummary>(keys.stats(), fetcher);
   const {
     data: reviewData,
     error: reviewError,
     isLoading: reviewLoading,
     mutate: mutateReview,
-  } = useSWR<{ review: WeeklyReview }>(reviewKey, fetcher);
+  } = useSWR<{ review: WeeklyReview }>(reviewKey, fetcher, {
+    // The page says it itself, once, rather than a toast on every visit.
+    onError: () => undefined,
+  });
+  const toast = useToast();
 
   const [dismissed, setDismissed] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
 
   const week = stats?.week ?? [];
-  const doneThisWeek = week.reduce((sum, d) => sum + d.done, 0);
+  const doneLast7 = week.reduce((sum, d) => sum + d.done, 0);
   const review = reviewData?.review;
   const needsAi = reviewError instanceof ApiError && reviewError.status === 409;
 
@@ -45,8 +53,8 @@ export default function ReviewPage() {
         ? await fetcher<{ review: WeeklyReview }>(`${keys.review(true)}&week=${linkedWeek}`)
         : await assistantApi.review(true);
       await mutateReview(next, { revalidate: false });
-    } catch {
-      await mutateReview();
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not write the review");
     } finally {
       setRefreshing(false);
     }
@@ -59,34 +67,45 @@ export default function ReviewPage() {
         subtitle={review ? weekRangeLabel(review.weekKey) : "How things have been going."}
       />
 
-      <section className="card mb-4 flex flex-col items-center gap-4 p-6 sm:flex-row sm:gap-8">
-        {statsLoading ? (
-          <Skeleton className="h-[148px] w-[148px] rounded-full" />
-        ) : (
-          <StreakRing days={stats?.streakDays ?? 0} />
-        )}
-        <div className="grid w-full flex-1 grid-cols-3 gap-2">
-          <StatTile label="Done this week" value={doneThisWeek} loading={statsLoading} />
-          <StatTile label="Open now" value={stats?.totalOpen ?? 0} loading={statsLoading} />
-          <StatTile label="Overdue now" value={stats?.overdue ?? 0} loading={statsLoading} tone="warn" />
-        </div>
-      </section>
+      {statsError && !stats ? (
+        <LoadFailed what="your numbers" onRetry={() => void mutateStats()} />
+      ) : (
+        <>
+          <section className="card mb-4 flex flex-col items-center gap-4 p-6 sm:flex-row sm:gap-8">
+            {stats ? (
+              <StreakRing days={stats.streakDays} />
+            ) : (
+              <Skeleton className="h-[148px] w-[148px] rounded-full" />
+            )}
+            <div className="grid w-full flex-1 grid-cols-3 gap-2">
+              <StatTile label="Done, last 7 days" value={stats && doneLast7} />
+              <StatTile label="Open now" value={stats?.totalOpen} />
+              <StatTile label="Overdue now" value={stats?.overdue} tone="warn" />
+            </div>
+          </section>
 
-      <section className="card mb-4 p-5">
-        <h2 className="mb-1 text-[15px] font-semibold tracking-tight text-ink">
-          Tasks completed each day
-        </h2>
-        <p className="mb-3 text-[13px] text-muted">
-          {doneThisWeek === 0
-            ? "No completions logged in the last seven days."
-            : `${doneThisWeek} in the last seven days.`}
-        </p>
-        {statsLoading ? (
-          <Skeleton className="h-[136px] w-full rounded-2xl" />
-        ) : (
-          <WeekChart week={week} />
-        )}
-      </section>
+          <section className="card mb-4 p-5">
+            <h2 className="mb-1 text-[15px] font-semibold tracking-tight text-ink">
+              Tasks completed each day
+            </h2>
+            {stats ? (
+              <>
+                <p className="mb-3 text-[13px] text-muted">
+                  {doneLast7 === 0
+                    ? "No completions logged in the last seven days."
+                    : `${doneLast7} in the last seven days.`}
+                </p>
+                <WeekChart week={week} />
+              </>
+            ) : (
+              <>
+                <Skeleton className="mb-3 h-[19px] w-40" />
+                <Skeleton className="h-[136px] w-full rounded-2xl" />
+              </>
+            )}
+          </section>
+        </>
+      )}
 
       {needsAi ? (
         dismissed ? null : (
@@ -100,11 +119,7 @@ export default function ReviewPage() {
           <Skeleton className="h-3.5 w-2/3" />
         </div>
       ) : review ? (
-        <motion.section
-          initial={{ opacity: 0, y: 8 }}
-          animate={{ opacity: 1, y: 0 }}
-          className="card p-5"
-        >
+        <section className="card animate-slide-up p-5">
           <div className="mb-2 flex items-center gap-2">
             <span className="grid h-6 w-6 place-items-center rounded-full bg-accent-soft text-accent">
               <IconSparkles className="h-3.5 w-3.5" />
@@ -121,7 +136,7 @@ export default function ReviewPage() {
 
           {review.bestDay ? (
             <p className="mt-3 text-[13px] text-muted">
-              Best day: <span className="font-medium text-ink">{review.bestDay}</span>
+              Best day: <span className="font-medium text-ink">{longDateLine(keyToDate(review.bestDay))}</span>
             </p>
           ) : null}
 
@@ -137,11 +152,16 @@ export default function ReviewPage() {
               ))}
             </div>
           ) : null}
-        </motion.section>
+        </section>
       ) : reviewError ? (
         // Nothing saved and the write failed; it isn't retried on its own today.
         <section className="card flex items-center gap-3 p-5">
-          <p className="flex-1 text-[14px] text-muted">Couldn’t write this week’s review.</p>
+          <div className="min-w-0 flex-1">
+            <p className="text-[14px] text-ink">Couldn’t write this week’s review.</p>
+            {reviewError instanceof ApiError ? (
+              <p className="mt-0.5 break-words text-[13px] text-muted">{reviewError.message}</p>
+            ) : null}
+          </div>
           <Button size="sm" onClick={refresh} loading={refreshing}>
             Try again
           </Button>
@@ -154,17 +174,16 @@ export default function ReviewPage() {
 function StatTile({
   label,
   value,
-  loading,
   tone = "default",
 }: {
   label: string;
-  value: number;
-  loading?: boolean;
+  /** Not in yet: a placeholder. */
+  value: number | undefined;
   tone?: "default" | "warn";
 }) {
   return (
     <div className="rounded-2xl border border-stroke bg-sunken px-3 py-3 text-center">
-      {loading ? (
+      {value === undefined ? (
         <Skeleton className="mx-auto h-7 w-10" />
       ) : (
         <div

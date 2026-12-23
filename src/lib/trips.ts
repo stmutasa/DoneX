@@ -166,7 +166,7 @@ export function travelLegs(events: CalendarEvent[], opts: TripOptions = {}): Tra
   return legs.sort((a, b) => Date.parse(a.start) - Date.parse(b.start));
 }
 
-/** Legs within a day of each other belong to the same trip. */
+/** Legs no further apart than this belong to the same trip. */
 const GAP_MS = 36 * 60 * 60 * 1000;
 /** A flight back within this long of a flight out is the same trip, with no hotel between. */
 const RETURN_MS = 21 * DAY_MS;
@@ -391,23 +391,25 @@ export function packingList(trip: Trip): string[] {
   return items;
 }
 
-/**
- * The wall clock at a place with this UTC offset. Shifting the instant and
- * reading it back in UTC gives the destination's time without needing a
- * timezone database — good enough for a trip-length window, which is all
- * this is used for.
- */
-export function wallClockAt(
-  now: Date,
-  offsetMinutes: number,
-): { time: string; dateKey: string; weekday: number } {
-  const shifted = new Date(now.getTime() + offsetMinutes * 60_000);
+/** "+09:00" for 540: the zone of a trip only an offset is known for. Every date
+ *  helper takes it, and it is good enough for as long as a trip lasts. */
+export function offsetZone(offsetMinutes: number): string {
+  const sign = offsetMinutes < 0 ? "-" : "+";
+  const abs = Math.abs(Math.round(offsetMinutes));
   const pad = (n: number) => String(n).padStart(2, "0");
-  return {
-    time: `${pad(shifted.getUTCHours())}:${pad(shifted.getUTCMinutes())}`,
-    dateKey: `${shifted.getUTCFullYear()}-${pad(shifted.getUTCMonth() + 1)}-${pad(shifted.getUTCDate())}`,
-    weekday: shifted.getUTCDay(),
-  };
+  return `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
+}
+
+/** The clock at a trip's destination, or null when the calendar doesn't say.
+ *  A named zone follows its own DST, which a fixed offset can't. */
+export function tripZone(trip: Trip | null): string | null {
+  return trip?.timeZone || (trip && trip.offsetMinutes !== null ? offsetZone(trip.offsetMinutes) : null);
+}
+
+/** Minutes east of UTC, which a phone sends as `offset` while its clock isn't home's. */
+export function awayOffsetFrom(url: string): number | null {
+  const minutes = Number(new URL(url).searchParams.get("offset") || NaN);
+  return Number.isInteger(minutes) && Math.abs(minutes) <= 14 * 60 ? minutes : null;
 }
 
 /** Hours between home and where you are, for the "3h ahead" line. */

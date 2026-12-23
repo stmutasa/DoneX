@@ -11,6 +11,7 @@
  * Pure: give it tasks and a clock and it returns the same answer every time.
  */
 import type { SessionRole, Task } from "@/lib/types";
+import { timeIn } from "@/lib/tzLabels";
 import { addDaysToDateKey, localDateKey } from "@/lib/utils";
 
 /** How far out "this week" reaches before everything becomes "later". */
@@ -30,7 +31,7 @@ export const BUCKET_TITLES: Record<Bucket, string> = {
 
 export interface FeedTask {
   title: string;
-  /** "Mon 14 Sep" · "Today" · null when undated */
+  /** "Mon 14 Sep" · "Today, 9:00 PM" · null when undated */
   due: string | null;
   dueAt: string | null;
   allDay: boolean;
@@ -118,9 +119,10 @@ export function buildFeed(args: {
 
   const toFeed = (t: Task, shared: FeedTask["shared"]): FeedTask => {
     const dueKey = t.dueAt ? localDateKey(t.dueAt, tz) : null;
+    const day = label(dueKey, todayKey);
     return {
       title: t.title,
-      due: label(dueKey, todayKey),
+      due: day && !t.allDay ? `${day}, ${timeIn(t.dueAt!, tz)}` : day,
       dueAt: t.dueAt,
       allDay: t.allDay,
       priority: t.priority,

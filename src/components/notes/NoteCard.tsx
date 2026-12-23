@@ -1,8 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
-import { motion } from "framer-motion";
-import { notesApi } from "@/lib/api";
+import { memo } from "react";
 import type { ChecklistItem, Note } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { IconCheck, IconPin } from "@/components/ui/icons";
@@ -10,45 +8,26 @@ import { noteSurface } from "./noteColors";
 
 const PREVIEW_ITEMS = 6;
 
-export function NoteCard({
+/** Kept as drawn until the note itself changes: there can be hundreds. */
+export const NoteCard = memo(function NoteCard({
   note,
   onOpen,
-  onChanged,
+  onTick,
 }: {
   note: Note;
   onOpen: (note: Note) => void;
-  onChanged?: () => void;
+  onTick: (note: Note, item: ChecklistItem) => void;
 }) {
-  const [items, setItems] = useState<ChecklistItem[]>(note.items ?? []);
-
-  useEffect(() => setItems(note.items ?? []), [note.items]);
-
+  const { items } = note;
   const doneCount = items.filter((i) => i.done).length;
   const visible = items.slice(0, PREVIEW_ITEMS);
   const hidden = Math.max(0, items.length - PREVIEW_ITEMS);
 
-  // Open with the ticks made on this card, not the list copy, which may not
-  // have caught up yet; the editor saves its items back in full.
-  const open = () => onOpen({ ...note, items });
-
-  const toggleItem = async (id: string) => {
-    const next = items.map((i) => (i.id === id ? { ...i, done: !i.done } : i));
-    setItems(next);
-    try {
-      await notesApi.update(note.id, { items: next });
-      onChanged?.();
-    } catch {
-      setItems(items);
-    }
-  };
+  const open = () => onOpen(note);
 
   return (
-    <motion.article
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, scale: 0.97 }}
-      transition={{ type: "spring", stiffness: 420, damping: 38 }}
-      className="mb-3 break-inside-avoid rounded-2xl border border-stroke bg-elev p-3.5 shadow-soft transition-shadow hover:shadow-lift"
+    <article
+      className="rounded-2xl border border-stroke bg-elev p-3.5 shadow-soft transition-shadow hover:shadow-lift"
       style={noteSurface(note.color)}
     >
       <button
@@ -77,7 +56,7 @@ export function NoteCard({
             <div key={item.id} className="flex items-start gap-2">
               <button
                 type="button"
-                onClick={() => toggleItem(item.id)}
+                onClick={() => onTick(note, item)}
                 aria-label={item.done ? `Uncheck ${item.text}` : `Check ${item.text}`}
                 aria-pressed={item.done}
                 className="-m-1.5 grid h-8 w-8 shrink-0 place-items-center rounded-full"
@@ -119,6 +98,6 @@ export function NoteCard({
           ) : null}
         </div>
       ) : null}
-    </motion.article>
+    </article>
   );
-}
+});

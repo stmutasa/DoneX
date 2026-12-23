@@ -167,12 +167,17 @@ describe("renderMarkdown", () => {
   it("writes something a chat window can read", () => {
     const f = feedOf([
       task({ title: "renew the permit", dueAt: "2026-09-14T13:00:00Z", priority: 3, projectId: "p1" }),
+      task({ title: "take the bins out", dueAt: "2026-09-17T04:00:00Z", allDay: true }),
+      task({ title: "call the clinic", dueAt: "2026-09-18T01:00:00Z" }),
       task({ title: "water the plants", notes: "the big one by the window" }),
     ]);
     const md = renderMarkdown(f);
     expect(md).toContain("# Sam's open tasks");
     expect(md).toContain("## Overdue (1)");
-    expect(md).toContain("**renew the permit** — Mon 14 Sep · High · House");
+    expect(md).toContain("**renew the permit** — Mon 14 Sep, 9:00 AM · High · House");
+    // An all-day task has no time to give.
+    expect(md).toMatch(/\*\*take the bins out\*\* — Today$/m);
+    expect(md).toContain("**call the clinic** — Today, 9:00 PM");
     expect(md).toContain("## No date (1)");
     expect(md).toContain("  > the big one by the window");
   });

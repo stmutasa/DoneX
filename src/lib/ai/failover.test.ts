@@ -1,22 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { isFailoverWorthy, needsOwner } from "@/lib/ai/adapters";
-import { NOT_CONFIGURED, NO_MODEL, cleanProviderMessage } from "@/lib/ai/provider";
-
-describe("isFailoverWorthy", () => {
-  it("hands a missing key or model to the backup — that is what a backup is for", () => {
-    expect(isFailoverWorthy(NOT_CONFIGURED)).toBe(true);
-    expect(isFailoverWorthy(NO_MODEL)).toBe(true);
-  });
-
-  it("fails over on the failures that actually strand the user", () => {
-    // The four real-world cases: dead key, quota, outage, silence.
-    expect(isFailoverWorthy(cleanProviderMessage(401, ""))).toBe(true);
-    expect(isFailoverWorthy(cleanProviderMessage(429, ""))).toBe(true);
-    expect(isFailoverWorthy(cleanProviderMessage(503, ""))).toBe(true);
-    expect(isFailoverWorthy("The AI provider took too long to respond.")).toBe(true);
-    expect(isFailoverWorthy("The model did not return valid JSON.")).toBe(true);
-  });
-});
+import { needsOwner } from "@/lib/ai/adapters";
+import { cleanProviderMessage } from "@/lib/ai/provider";
 
 describe("cleanProviderMessage", () => {
   it("surfaces the provider's own wording when it gives one", () => {
@@ -35,6 +19,16 @@ describe("cleanProviderMessage", () => {
 });
 
 describe("needsOwner", () => {
+  it("flags a model the provider has retired, in each one's words", () => {
+    for (const said of [
+      "The model `gpt-test` does not exist or you do not have access to it.",
+      "models/gemini-test is no longer available to new users.",
+      "This model claude-test has been deprecated and is no longer served.",
+    ]) {
+      expect(needsOwner(said), said).toBe(true);
+    }
+  });
+
   it("flags what only the owner can fix", () => {
     expect(needsOwner("OpenAI has no API key saved")).toBe(true);
     expect(needsOwner("OpenAI has no model selected")).toBe(true);

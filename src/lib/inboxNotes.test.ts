@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { composeInboxNotes } from "@/lib/inboxNotes";
+import { composeInboxNotes, liveSuggestion, plainTask } from "@/lib/inboxNotes";
+import type { InboxItem } from "@/lib/types";
 
 const base = {
   content: "Hi — your policy renews on the 20th. Confirm the new premium of $412 or call us.",
@@ -64,7 +65,7 @@ describe("composeInboxNotes", () => {
 
   it("names texts and manual captures for what they are", () => {
     expect(composeInboxNotes({ ...base, source: "sms", summary: "s" })).toContain("· text ·");
-    expect(composeInboxNotes({ ...base, source: "quick", summary: "s" })).toContain("· quick ·");
+    expect(composeInboxNotes({ ...base, source: "quick", fromLabel: "", summary: "s" })).toContain("From you · quick ·");
   });
 
   it("copes with a missing sender and an unparseable date", () => {
@@ -90,7 +91,10 @@ describe("composeInboxNotes — a deadline nobody named", () => {
 
   it("says plainly that the deadline was suggested, and why", () => {
     const notes = composeInboxNotes({ ...base, suggestedDeadline: "Ana is waiting — two days is polite" });
-    expect(notes).toContain("Suggested deadline — no date was given: Ana is waiting — two days is polite.");
+    expect(notes).toContain("Suggested deadline — no date in the preview: Ana is waiting — two days is polite.");
+    // A text is read in full, so there it can be said outright.
+    const text = composeInboxNotes({ ...base, source: "sms", suggestedDeadline: "they are waiting" });
+    expect(text).toContain("Suggested deadline — no date was given: they are waiting.");
   });
 
   it("sits between what was asked and where it came from", () => {
@@ -121,5 +125,56 @@ describe("composeInboxNotes in the user's timezone", () => {
   it("falls back to the process clock when the zone isn't a real one", () => {
     const notes = composeInboxNotes({ ...base, summary: "s", tz: "Not/AZone" });
     expect(notes).toContain("· email ·");
+  });
+});
+
+const item = (over: Partial<InboxItem>): InboxItem => ({
+  id: "i1",
+  source: "sms",
+  externalId: null,
+  fromLabel: "Riverside Clinic",
+  content: "Reply C to confirm",
+  receivedAt: "2026-10-27T01:30:00.000Z",
+  status: "new",
+  suggestion: null,
+  resolvedTaskId: null,
+  settledAt: null,
+  createdAt: "2026-10-27T01:30:00.000Z",
+  ...over,
+});
+
+describe("plainTask", () => {
+  it("keeps every word of an item too long for a title, and who sent it", () => {
+    const content = `Your appointment is on the 4th. ${"Bring the forms, your card and the list of tablets. ".repeat(8)}Parking code 4417. Reply C to confirm`;
+    const { title, notes } = plainTask(item({ content }), "America/New_York");
+    expect(title.length).toBeLessThanOrEqual(120);
+    expect(title.endsWith("…")).toBe(true);
+    expect(notes).toBe(`${content}\n\nFrom Riverside Clinic · text · Oct 26`);
+  });
+
+  it("doesn't repeat a short one, and adds nothing to the user's own thought", () => {
+    expect(plainTask(item({})).notes).not.toContain("Reply C");
+    expect(plainTask(item({ source: "quick", fromLabel: "", content: " buy stamps " }))).toEqual({ title: "buy stamps", notes: "" });
+  });
+
+  it("keeps the lines of a thought written as a list", () => {
+    const list = plainTask(item({ source: "quick", content: "hardware store\nscrews\nsandpaper" }));
+    expect(list).toEqual({ title: "hardware store screws sandpaper", notes: "hardware store\nscrews\nsandpaper" });
+  });
+});
+
+describe("liveSuggestion", () => {
+  const tz = "America/New_York";
+  const now = new Date("2026-11-13T03:00:00Z"); // still Thursday the 12th in New York
+  const due = (dueAt: string, dueSuggested?: boolean) =>
+    liveSuggestion(item({ suggestion: { action: "task", reason: "", dueSuggested, task: { title: "t", dueAt, allDay: true } } }), tz, now)?.task?.dueAt;
+
+  it("moves a guessed deadline that has gone by up to today", () => {
+    expect(due("2026-11-10T05:00:00.000Z", true)).toBe("2026-11-12T05:00:00.000Z");
+  });
+
+  it("leaves one still ahead, and any date the sender gave", () => {
+    expect(due("2026-11-12T05:00:00.000Z", true)).toBe("2026-11-12T05:00:00.000Z");
+    expect(due("2026-11-10T05:00:00.000Z")).toBe("2026-11-10T05:00:00.000Z");
   });
 });

@@ -2,32 +2,8 @@
 
 import type { ReactNode } from "react";
 import { cn } from "@/lib/utils";
-
-export function Badge({
-  children,
-  tone = "neutral",
-  className,
-}: {
-  children: ReactNode;
-  tone?: "neutral" | "accent" | "ok" | "warn" | "danger";
-  className?: string;
-}) {
-  return (
-    <span
-      className={cn(
-        "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-5",
-        tone === "neutral" && "bg-sunken text-muted",
-        tone === "accent" && "bg-accent-soft text-accent",
-        tone === "ok" && "bg-ok/12 text-ok",
-        tone === "warn" && "bg-warn/15 text-warn",
-        tone === "danger" && "bg-danger/12 text-danger",
-        className,
-      )}
-    >
-      {children}
-    </span>
-  );
-}
+import { Button } from "./Button";
+import { IconRefresh } from "./icons";
 
 export function CountBadge({ count, className }: { count: number; className?: string }) {
   if (count <= 0) return null;
@@ -72,6 +48,22 @@ export function EmptyState({
       ) : null}
       {action ? <div className="mt-5">{action}</div> : null}
     </div>
+  );
+}
+
+/** A list that did not arrive, which is not the same as an empty one. */
+export function LoadFailed({ what, onRetry }: { what: string; onRetry: () => void }) {
+  return (
+    <EmptyState
+      emoji="📡"
+      title={`Could not load ${what}`}
+      message="Check your connection and try again."
+      action={
+        <Button icon={<IconRefresh className="h-4 w-4" />} onClick={onRetry}>
+          Try again
+        </Button>
+      }
+    />
   );
 }
 

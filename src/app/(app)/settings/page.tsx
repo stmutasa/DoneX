@@ -7,14 +7,14 @@ import useSWR from "swr";
 import { fetcher, keys } from "@/lib/api";
 import type { GoogleStatus, MaskedSettings } from "@/lib/types";
 import { Page } from "@/components/shell/Page";
-import { PageHeader, Skeleton } from "@/components/ui/Misc";
+import { LoadFailed, PageHeader, Skeleton } from "@/components/ui/Misc";
 import { IconChevronRight } from "@/components/ui/icons";
 import { groupsFor, findSection } from "@/components/settings/registry";
 
 /** Settings hub: grouped menu rows with live status, one sub-page per row. */
 export default function SettingsPage() {
   const router = useRouter();
-  const { data: settings, isLoading } = useSWR<MaskedSettings>(keys.settings(), fetcher);
+  const { data: settings, error, mutate } = useSWR<MaskedSettings>(keys.settings(), fetcher);
   const { data: google } = useSWR<GoogleStatus>(keys.googleStatus(), fetcher);
 
   // Legacy deep links (/settings#ai from old buttons, bookmarks, docs) land
@@ -33,7 +33,9 @@ export default function SettingsPage() {
     <Page>
       <PageHeader title="Settings" subtitle="Make DoneX yours." />
 
-      {isLoading || !settings ? (
+      {!settings && error ? (
+        <LoadFailed what="your settings" onRetry={() => void mutate()} />
+      ) : !settings ? (
         <div className="space-y-4">
           {["h-44", "h-44", "h-44", "h-32"].map((h, i) => (
             <Skeleton key={i} className={`w-full rounded-2xl ${h}`} />

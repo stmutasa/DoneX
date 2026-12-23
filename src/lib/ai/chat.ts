@@ -9,8 +9,8 @@ import type {
 import {
   adapterFor,
   aiConfigured,
+  backupFailed,
   fallbackConfig,
-  isFailoverWorthy,
   workingConfig,
   recordFallback,
 } from "@/lib/ai/adapters";
@@ -19,11 +19,11 @@ import { asRecord, safeJsonParse } from "@/lib/ai/json";
 import { chatSystemPrompt } from "@/lib/ai/prompts";
 import {
   NOT_CONFIGURED,
+  REFUSED,
   describeCallError,
   timeoutSignal,
   type LlmToolResult,
   type LlmTurn,
-  type ProviderConfig,
 } from "@/lib/ai/provider";
 import { encodeSse } from "@/lib/ai/sse";
 import { TOOLS, findTool, toolContext } from "@/lib/ai/tools";
@@ -31,8 +31,7 @@ import { TOOLS, findTool, toolContext } from "@/lib/ai/tools";
 const MAX_TOOL_ROUNDS = 6;
 const HISTORY_LIMIT = 24;
 const DEFAULT_TITLE = "New chat";
-/** Said when a turn ends with no text and no tool work: a refusal, a content
- *  filter or a reply cut off before it started all come back empty. */
+/** Said when a turn ends with no text and no tool work. */
 export const EMPTY_REPLY = "No reply came back. Try again, or put it another way.";
 /** Saved for a turn stopped before it said anything. */
 export const STOPPED_NOTE = "Stopped.";
@@ -49,13 +48,6 @@ export function stopChatTurn(turnId: string): boolean {
   if (!turn) return false;
   turn.abort();
   return true;
-}
-
-/** A backup that failed as well: why it was covering, then what went wrong. */
-function backupFailed(why: string, backup: ProviderConfig, err: unknown): Error {
-  return new Error(
-    `${why} — and the ${backup.kind} backup (${backup.model}) also failed: ${describeCallError(err)}`,
-  );
 }
 
 export interface ChatTurnInput {
@@ -179,6 +171,7 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
 
       let conversation: Conversation | null = null;
       const activity: ToolActivity[] = [];
+      let full = "";
 
       try {
         const tz = settingsRepo.getApp().tz;
@@ -231,9 +224,9 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
         let handover: string | null = start.standIn;
         const tctx = toolContext(tz, input.location);
 
-        let full = "";
         // Tool calls the model still wanted when the rounds ran out.
         let unfinished: string[] | null = null;
+        let cutOff = false;
         let stopped = false;
 
         for (let round = 0; round <= MAX_TOOL_ROUNDS; round++) {
@@ -241,7 +234,8 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
             stopped = true;
             break;
           }
-          let pendingBreak = full.length > 0;
+          const saidBefore = full.length;
+          let pendingBreak = saidBefore > 0;
           const streamOnce = () =>
             adapter.stream({
               cfg,
@@ -271,12 +265,12 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
               break;
             }
             if (handover !== null) throw backupFailed(handover, cfg, err);
-            // Only safe to retry elsewhere while nothing has been spoken yet —
+            // Only safe to retry elsewhere while this step has said nothing yet:
             // restarting mid-answer would repeat text the user already saw.
             const reason = describeCallError(err);
-            const backup = full.length === 0 ? await fallbackConfig() : null;
+            const backup = full.length === saidBefore ? await fallbackConfig() : null;
             const same = backup !== null && backup.kind === cfg.kind && backup.model === cfg.model;
-            if (!backup || same || !isFailoverWorthy(reason)) throw err;
+            if (!backup || same) throw err;
             handover = reason;
             const from = cfg.kind;
             cfg = backup;
@@ -297,7 +291,10 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
             standIn = null;
           }
 
-          if (outcome.toolCalls.length === 0) break;
+          if (outcome.toolCalls.length === 0) {
+            cutOff = outcome.cutOff === true;
+            break;
+          }
           if (round === MAX_TOOL_ROUNDS) {
             // Out of rounds. Say what was left undone rather than drop it.
             unfinished = outcome.toolCalls.flatMap((call) => {
@@ -316,6 +313,7 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
             role: "assistant",
             text: outcome.text,
             toolCalls: outcome.toolCalls,
+            native: outcome.native,
           });
 
           const results: LlmToolResult[] = [];
@@ -331,7 +329,17 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
               });
               continue;
             }
-            const args = asRecord(safeJsonParse(call.args || "{}")) ?? {};
+            const args = call.cut ? null : asRecord(safeJsonParse(call.args || "{}"));
+            if (!args) {
+              // Never run on a guess; the model can send it again whole.
+              const why = call.cut ? "This call was cut off at the length limit" : "The input was not valid JSON";
+              results.push({
+                id: call.id,
+                name: call.name,
+                content: JSON.stringify({ error: `${why}, so nothing was done. Send it again.` }),
+              });
+              continue;
+            }
             let label = spec.name;
             try {
               label = spec.label(args, tctx);
@@ -400,6 +408,7 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
               : "I hit my step limit before I could finish. Ask me to carry on.",
           );
         }
+        if (cutOff) say("That hit the length limit for one reply, so it stops here. Ask me to carry on.");
         // No text and no tool work at all is not a success.
         if (!full.trim()) throw new Error(EMPTY_REPLY);
 
@@ -423,7 +432,9 @@ export function runChatTurn(input: ChatTurnInput): ReadableStream<Uint8Array> {
             conversationsRepo.addMessage(
               conversation.id,
               "assistant",
-              `Sorry — ${message}`,
+              // What was already read out stays in the transcript, except
+              // after a refusal, whose half-answer isn't meant to be kept.
+              full.trim() && !message.includes(REFUSED) ? `${full}\n\nSorry — ${message}` : `Sorry — ${message}`,
               activity
             );
           } catch {

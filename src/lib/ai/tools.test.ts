@@ -13,7 +13,8 @@ process.env.DATA_DIR = DIR;
 const { findTool, readDueInput, toolContext } = await import("@/lib/ai/tools");
 const { getDb } = await import("@/lib/db");
 const { notesRepo, projectsRepo, settingsRepo, tasksRepo } = await import("@/lib/db/repos");
-const { isoFromLocal } = await import("@/lib/utils");
+const { firstOccurrenceKey } = await import("@/lib/recurrence");
+const { isoFromLocal, localDateKey } = await import("@/lib/utils");
 
 const TZ = "America/New_York";
 
@@ -149,7 +150,7 @@ describe("update_task keeps a monthly repeat day", () => {
   it("on a one-off push to another day", async () => {
     const id = clampedTask("gas bill");
     await run("update_task", { id, dueAt: "2026-11-27T09:00" });
-    expect(tasksRepo.get(id)?.recurrence).toEqual({ freq: "monthly", byMonthDay: 31 });
+    expect(tasksRepo.get(id)?.recurrence).toMatchObject({ freq: "monthly", byMonthDay: 31 });
   });
 
   it("but takes the day sent in recurrence.byMonthDay", async () => {
@@ -229,11 +230,39 @@ describe("create_task and update_task", () => {
     expect(tasksRepo.get(id)?.recurrence).toEqual({ freq: "monthly", byMonthDay: 31 });
   });
 
+  it("starts a repeat that has no date on its first day", async () => {
+    await run("create_task", {
+      title: "water plants",
+      recurrence: { freq: "weekly", byWeekday: [6] },
+    });
+    const task = tasksRepo.list({}).find((t) => t.title === "water plants");
+    expect(task?.allDay).toBe(true);
+    const first = firstOccurrenceKey(
+      { freq: "weekly", interval: 1, byWeekday: [6] },
+      localDateKey(new Date(), TZ),
+    );
+    expect(task?.dueAt).toBe(isoFromLocal(first, "00:00", TZ));
+  });
+
+  it("offers a place only where one is looked up", () => {
+    const fields = (name: string) => Object.keys(findTool(name)?.parameters.properties ?? {});
+    expect(fields("create_task")).toContain("locationQuery");
+    expect(fields("update_task")).not.toContain("locationQuery");
+  });
+
+  it("starts it on its first day too when the repeat is added later", async () => {
+    const task = tasksRepo.create({ title: "stretch" });
+    const rule = { freq: "weekly", interval: 1, byWeekday: [2] } as const;
+    await run("update_task", { id: task.id, recurrence: rule });
+    const first = firstOccurrenceKey({ ...rule, byWeekday: [2] }, localDateKey(new Date(), TZ));
+    expect(tasksRepo.get(task.id)).toMatchObject({ allDay: true, dueAt: isoFromLocal(first, "00:00", TZ) });
+  });
+
   it("pins the anchor day when update_task adds a repeat", async () => {
     const task = tasksRepo.create({ title: "rent", dueAt: isoFromLocal("2026-03-31", "09:00", TZ) });
     const out = await run("update_task", { id: task.id, recurrence: { freq: "monthly", interval: 3 } });
     expect(tasksRepo.get(task.id)?.recurrence).toEqual({ freq: "monthly", interval: 3, byMonthDay: 31 });
-    expect((out.payload as { updated: { repeat: string } }).updated.repeat).toBe("Quarterly on day 31");
+    expect((out.payload as { updated: { repeat: string } }).updated.repeat).toBe("Quarterly on the 31st");
   });
 
   it("moves only this occurrence when dueAt changes, and the repeat day when one is sent", async () => {
@@ -244,7 +273,7 @@ describe("create_task and update_task", () => {
     });
     const id = (out.payload as { created: { id: string } }).created.id;
     await run("update_task", { id, dueAt: "2026-02-05T09:00" });
-    expect(tasksRepo.get(id)?.recurrence).toEqual({ freq: "monthly", byMonthDay: 31 });
+    expect(tasksRepo.get(id)?.recurrence).toEqual({ freq: "monthly", byMonthDay: 31, movedFrom: "2026-01-31" });
     await run("update_task", { id, recurrence: { freq: "monthly", byMonthDay: 5 } });
     expect(tasksRepo.get(id)?.recurrence).toEqual({ freq: "monthly", byMonthDay: 5 });
   });

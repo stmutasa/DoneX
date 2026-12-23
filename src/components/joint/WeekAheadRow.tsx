@@ -13,7 +13,7 @@ import { DraftTimeInput } from "./DraftTimeInput";
 
 /**
  * The Sunday look at the week to come, adjustable from the shared list —
- * the partner never sees Settings, so this is her only way to move hers.
+ * the partner never sees Settings, so this is their only way to move theirs.
  * The last one sent is kept here too, since a swiped notification is gone.
  */
 export function WeekAheadRow() {
@@ -42,7 +42,7 @@ export function WeekAheadRow() {
     try {
       const res = await jointApi.testWeekAhead();
       setPreview(res.text || res.message);
-      toast.success(res.message);
+      toast[res.text && !res.sent ? "error" : "success"](res.message);
       await mutate();
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Could not send that");
@@ -107,7 +107,7 @@ export function WeekAheadRow() {
             <div className="rounded-2xl border border-stroke bg-sunken px-3.5 py-2.5">
               {!preview && data.last?.weekOf ? (
                 <p className="mb-1 text-[11.5px] uppercase tracking-wide text-faint">
-                  Last sent · week of {data.last.weekOf}
+                  Last one · week of {data.last.weekOf}
                 </p>
               ) : null}
               <p className="text-[13px] leading-relaxed text-ink">{shown}</p>

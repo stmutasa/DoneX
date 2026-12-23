@@ -19,11 +19,19 @@ export function TagInput({
   const [draft, setDraft] = useState("");
   const listId = useId();
 
-  const add = (raw: string) => {
-    const tag = raw.trim().replace(/^#/, "").toLowerCase();
-    if (!tag) return;
-    if (!value.includes(tag)) onChange([...value, tag]);
-    setDraft("");
+  const add = (...raw: string[]) => {
+    const tags = raw.map((t) => t.trim().replace(/^[#@]/, "").toLowerCase());
+    const fresh = [...new Set(tags)].filter((t) => t && !value.includes(t));
+    if (fresh.length) onChange([...value, ...fresh]);
+  };
+
+  // A comma or a space ends a tag. Read from the text, as phone keyboards
+  // don't say which key was pressed. A saved tag picked from the list may
+  // have a space of its own.
+  const type = (text: string) => {
+    const parts = /[\s,]/.test(text) && suggestions.includes(text) ? [text, ""] : text.split(/[\s,]+/);
+    setDraft(parts.pop() ?? "");
+    add(...parts);
   };
 
   const unused = suggestions.filter((s) => !value.includes(s)).slice(0, 8);
@@ -57,18 +65,16 @@ export function TagInput({
           id={`${listId}-input`}
           list={listId}
           value={draft}
-          onChange={(e) => setDraft(e.target.value)}
+          onChange={(e) => type(e.target.value)}
           onKeyDown={(e) => {
-            if (e.key === "Enter" || e.key === "," || e.key === " ") {
-              if (draft.trim()) {
-                e.preventDefault();
-                add(draft);
-              }
+            if (e.key === "Enter" && draft) {
+              e.preventDefault();
+              type(`${draft} `);
             } else if (e.key === "Backspace" && !draft && value.length) {
               onChange(value.slice(0, -1));
             }
           }}
-          onBlur={() => draft.trim() && add(draft)}
+          onBlur={() => draft && type(`${draft} `)}
           placeholder={value.length ? "" : "Add a tag…"}
           className="min-w-[100px] flex-1 bg-transparent py-1 text-[14px] text-ink outline-none placeholder:text-faint"
         />

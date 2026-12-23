@@ -7,22 +7,22 @@
  * built by exactly the same code.
  */
 import "server-only";
-import { generateWeekAhead } from "@/lib/ai";
+import { generateWeekAhead, viewpointNames } from "@/lib/ai";
 import { settingsRepo } from "@/lib/db/repos";
 import { ownerEvents, partnerEvents } from "@/lib/jointFeeds";
 import { isoFromLocal } from "@/lib/utils";
 import {
   kvLastWeekAhead,
   parseLastWeekAhead,
+  unreadLine,
   weekWindow,
   type LastWeekAhead,
+  type WeekCalendar,
+  type WeekEvent,
 } from "@/lib/weekAhead";
 import type { AppSettings, CalendarEvent, SessionRole } from "@/lib/types";
 
 export type { LastWeekAhead } from "@/lib/weekAhead";
-
-/** The week key the scheduler claimed, as the build before v1.33.0 wrote it. */
-export const kvLastWeekAheadWeek = (role: SessionRole) => `sched.lastWeekAhead.${role}`;
 
 export function readLastWeekAhead(role: SessionRole): LastWeekAhead | null {
   return parseLastWeekAhead(settingsRepo.getKV(kvLastWeekAhead(role)));
@@ -37,10 +37,7 @@ export function writeLastWeekAhead(role: SessionRole, entry: LastWeekAhead): voi
  * surface they both already see, so neither side is hidden from the other —
  * unlike the task lists, which stay per-person.
  */
-export async function weekEvents(
-  settings: AppSettings,
-  todayKey: string,
-): Promise<{ events: CalendarEvent[]; weekOf: string }> {
+export async function weekEvents(settings: AppSettings, todayKey: string): Promise<WeekCalendar> {
   const tz = settings.tz;
   const { fromKey, toKey } = weekWindow(todayKey);
   const window = {
@@ -52,27 +49,35 @@ export async function weekEvents(
     ownerEvents(settings.joint, window),
     partnerEvents(settings.joint, window),
   ]);
-  return { events: [...mine.events, ...theirs.events], weekOf: fromKey };
+  // One dinner on both calendars is one dinner; anything else needs a name on
+  // it, because this is written to one of you about both of you.
+  const idOf = (e: CalendarEvent) => JSON.stringify([e.title, e.start, e.end]);
+  const events = new Map<string, WeekEvent>(mine.events.map((e) => [idOf(e), { ...e, who: "owner" }]));
+  for (const e of theirs.events) {
+    // A second copy on the same calendar doesn't take the first person's name off it.
+    const known = events.get(idOf(e))?.who ?? "partner";
+    events.set(idOf(e), { ...e, who: known === "partner" ? "partner" : "both" });
+  }
+
+  const unread: SessionRole[] = [];
+  for (const [role, { warning }] of [["owner", mine], ["partner", theirs]] as const) {
+    if (!warning) continue;
+    unread.push(role);
+    console.error("[weekAhead] calendar", warning);
+  }
+  return { events: [...events.values()], unread, weekOf: fromKey };
 }
 
-/** The finished text for one person, or "" when their week is empty. */
+/** The finished text for one person, or "" when their week is empty.
+ *  `missing` says which calendar couldn't be read, if any. */
 export async function buildWeekAhead(
   role: SessionRole,
   todayKey: string,
-): Promise<{ text: string; weekOf: string }> {
+): Promise<{ text: string; missing: string }> {
   const settings = settingsRepo.getApp();
-  let events: CalendarEvent[] = [];
-  let weekOf = weekWindow(todayKey).fromKey;
-  try {
-    const found = await weekEvents(settings, todayKey);
-    events = found.events;
-    weekOf = found.weekOf;
-  } catch (err) {
-    // A dead calendar feed shouldn't cost you the task half of the summary.
-    console.error("[weekAhead] calendars", err);
-  }
-
-  const text = await generateWeekAhead(role, events, weekOf);
-  if (text) writeLastWeekAhead(role, { text, weekOf, at: new Date().toISOString() });
-  return { text, weekOf };
+  const week = await weekEvents(settings, todayKey);
+  const missing = unreadLine(week.unread, role, viewpointNames(settings.joint, role).partnerName);
+  const text = await generateWeekAhead(role, week);
+  if (text) writeLastWeekAhead(role, { text, weekOf: week.weekOf, at: new Date().toISOString() });
+  return { text, missing };
 }

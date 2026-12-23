@@ -26,6 +26,8 @@ export interface RecurrenceRule {
   byWeekday?: number[];
   /** for monthly: 1–31 (clamped to month length) */
   byMonthDay?: number;
+  /** The day ("YYYY-MM-DD") this occurrence was moved off by hand; only tasksRepo.update sets it. */
+  movedFrom?: string;
 }
 
 export interface TaskLocation {
@@ -45,6 +47,8 @@ export interface Task {
   createdBy: SessionRole;
   /** joint list: whose job this is, or null when it belongs to neither */
   assignedTo: SessionRole | null;
+  /** who tagged it; absent on tasks tagged before this was recorded */
+  assignedBy?: SessionRole | null;
   priority: Priority;
   /** ISO datetime (UTC) or null. If allDay, time component is 00:00 local encoded at creation. */
   dueAt: string | null;
@@ -93,8 +97,6 @@ export interface TaskListFilter {
   excludeProjects?: boolean;
   /** which list; repo defaults to "personal" so joint tasks never leak in */
   space?: TaskSpace;
-  /** ISO date bound for scheduler queries */
-  dueBefore?: string;
 }
 
 export interface Project {
@@ -164,6 +166,8 @@ export interface InboxItem {
   status: InboxStatus;
   suggestion: InboxSuggestion | null;
   resolvedTaskId: string | null;
+  /** when it last left the inbox; a waiting item that has one was brought back */
+  settledAt: string | null;
   createdAt: string;
 }
 
@@ -197,6 +201,8 @@ export interface StatsSummary {
   week: { dateLocal: string; done: number }[];
   totalOpen: number;
   overdue: number;
+  /** inbox items still waiting, for the badge on the Inbox tab */
+  inboxNew: number;
 }
 
 // ── Chat / assistant ───────────────────────────────────────────────────────
@@ -260,11 +266,8 @@ export interface AISettings {
   openaiModel: string;
   anthropicModel: string;
   geminiModel: string;
-  openaiKey: string;
-  anthropicKey: string;
   /** OpenAI-compatible endpoint for "custom" (e.g. OpenRouter, local) */
   customBaseUrl: string;
-  customKey: string;
   customModel: string;
   /** provider to use when the active one errors; "" = no failover */
   fallbackProvider: "" | AIProviderKind;
@@ -272,13 +275,6 @@ export interface AISettings {
   fallbackModel: string;
   /** the model you picked for the backup; "" = follow that provider's newest */
   fallbackModelPinned: string;
-}
-
-/** A key being saved or cleared — kept so "where did my key go?" has an answer. */
-export interface AiKeyEvent {
-  at: string;
-  provider: AIProviderKind;
-  action: "saved" | "cleared";
 }
 
 /** Recorded whenever a call had to fall back, so it is never silent. */
@@ -351,7 +347,7 @@ export interface JointSettings {
   ownerIcsUrl: string;
   /** ICS feed for the partner's calendar */
   partnerIcsUrl: string;
-  /** her Google calendar id (usually her address) when she shares it with the
+  /** their Google calendar id (usually their address) when it is shared with the
    *  owner's Google account — read through the owner's existing connection */
   partnerGoogleId: string;
   /** each person's color on shared surfaces — a JointColorId (see jointColors.ts) */
@@ -372,10 +368,34 @@ export interface JointSettings {
   nudgeTime: string; // "18:00" local, checked once a day
 }
 
+/** GET /api/auth/me: who is signed in, and what the app looks like for them. */
+export interface Me {
+  role: SessionRole;
+  ownerName: string;
+  partnerName: string;
+  ownerColor: string;
+  partnerColor: string;
+  /** settings.tz: all-day dates are midnight here */
+  tz: string;
+  /** what is switched off is hidden, and its page sends you back to Today */
+  features: FeatureSettings;
+  /** the other person's, so the app promises them an alert only when one can arrive */
+  theirAlerts: AlertState;
+  /** both PINs are the same: only the owner can fix that, so only they hear of it */
+  pinCollision: boolean;
+}
+
+/** Whether alerts can reach someone, as far as the server can tell. */
+export interface AlertState {
+  /** a device is signed up */
+  on: boolean;
+  /** why the last alert reached none of their devices, "" when one did */
+  missed: string;
+}
+
 export interface AppSettings {
   pinHash: string; // "" until setup
   tz: string; // IANA, e.g. "America/New_York"
-  theme: "system" | "light" | "dark";
   ai: AISettings;
   voice: VoiceSettings;
   features: FeatureSettings;
@@ -401,7 +421,7 @@ export interface MaskedSettings
     ownerIcsSet: boolean;
     partnerIcsSet: boolean;
   };
-  ai: Omit<AISettings, "openaiKey" | "anthropicKey" | "customKey"> & {
+  ai: AISettings & {
     openaiKey: SecretMark;
     anthropicKey: SecretMark;
     geminiKey: SecretMark;
@@ -411,23 +431,15 @@ export interface MaskedSettings
     clientSecret: SecretMark;
     mapsApiKey: SecretMark;
   };
-  pushConfigured: boolean;
   /** most recent automatic failover, or null if it has never happened */
   aiFallback: AiFallbackEvent | null;
-  /** when each provider's key was last saved or cleared, newest first */
-  aiKeyLog: AiKeyEvent[];
 }
 
 export interface SecretMark {
   set: boolean;
   last4: string;
-  /** where the key in use comes from: Railway's environment, an older copy in
-   *  the app, or nowhere */
-  source?: "env" | "none";
-  /** the environment variable that supplies it */
+  /** the environment variable an AI key is read from */
   envVar?: string;
-  /** a copy saved in the app exists (in use only when the variable isn't set) */
-  storedCopy?: boolean;
 }
 
 // ── Google integration ─────────────────────────────────────────────────────
@@ -463,6 +475,8 @@ export interface GmailScanState {
 export interface GoogleStatus {
   configured: boolean; // client id+secret present
   connected: boolean;
+  /** Google ended the connection, and nobody has reconnected since */
+  expired: boolean;
   email: string | null;
   scopes: string[];
   /** so silent background scan failures are visible in Settings */
@@ -504,7 +518,7 @@ export interface NearbyTask {
 export interface LogbookDay {
   dateLocal: string;
   /** `id` names the completion itself, so one entry can be taken back out */
-  entries: { id?: string; taskId: string; title: string; completedAt: string }[];
+  entries: { id: string; taskId: string; title: string; completedAt: string }[];
 }
 
 // ── Model registry ─────────────────────────────────────────────────────────

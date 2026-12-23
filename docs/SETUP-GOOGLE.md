@@ -1,7 +1,7 @@
 # Connect Google Calendar & Gmail
 
 DoneX uses your own Google Cloud OAuth client — no shared app, no third-party
-relay. Tokens are stored only in your DoneX database.
+relay. Tokens are stored only in your DoneX database and its backups.
 
 ## 1. Create a Google Cloud project
 
@@ -27,11 +27,11 @@ relay. Tokens are stored only in your DoneX database.
 
 > **Testing mode note:** refresh tokens for apps in Testing mode expire after
 > **7 days**, so Google will silently disconnect DoneX weekly and you'll need
-> to reconnect. To avoid that, go back to the OAuth consent screen and click
-> **Publish App**. An unverified app is fine for personal, single-user use —
-> Google's verification review is only required for apps used by the public.
-> After publishing, connecting will show an "unverified app" warning screen;
-> click **Advanced** → **Go to DoneX (unsafe)** / **Continue** to proceed.
+> to reconnect. To avoid that, go back to the OAuth consent screen (Google also
+> calls it **Audience**) and click **Publish App**. An unverified app is fine for
+> personal use — Google's verification review is only required for apps used by
+> the public. After publishing, connecting will show an "unverified app" warning
+> screen; click **Advanced** → **Go to DoneX (unsafe)** / **Continue** to proceed.
 > This warning is expected and safe to dismiss for your own app.
 
 ## 4. Create OAuth credentials
@@ -59,19 +59,29 @@ relay. Tokens are stored only in your DoneX database.
 
 ## 5. Connect in DoneX
 
-1. Open DoneX → **Settings** → **Google**.
-2. Paste the **Client ID** and **Client Secret** → **Connect**.
-3. You're sent to Google's consent screen. Sign in, and if you see the
+1. Open DoneX → **Settings** → **Google Calendar & Gmail**.
+2. Paste the **Client ID**. It saves itself when you leave the box.
+3. Paste the **Client secret** and tap **Save secret**.
+4. Tap **Connect Google**. The button reads **Add credentials first** until both
+   are saved.
+5. You're sent to Google's consent screen. Sign in, and if you see the
    unverified-app warning, click **Continue**.
-4. Approve the requested permissions. You're redirected back to DoneX,
-   connected.
+6. Approve the requested permissions. You're redirected back to DoneX,
+   connected. Your mail is checked once an hour from then on; the switch is
+   **Scan Gmail hourly**.
+
+**Places on tasks (optional).** In the same Google Cloud project, enable
+**Places API (New)**, then make a key under **Credentials** → **Create
+Credentials** → **API key**. Paste it into **Maps API key** at the bottom of the
+same DoneX page and tap **Save key**; tasks can then carry a place, and Nearby
+can sort them by distance.
 
 ## Scopes used
 
 | Scope | Why |
 |---|---|
-| `calendar.events` | Read your events for the briefing/today view, and create events when you accept AI-suggested plan blocks to your calendar. |
-| `gmail.readonly` | Scan unread mail in your Primary inbox so it can be triaged into the DoneX inbox. Read-only — DoneX never sends or deletes mail. |
+| `calendar.events` | Read your events for Today, the briefing, trips and the shared calendar. DoneX never creates or changes an event. |
+| `gmail.readonly` | Read the mail that is triaged into the DoneX inbox: unread mail in your inbox from the last 7 days, without what Gmail files under Promotions and Social. Change the search under **Which mail gets pulled in**. Triage also looks at what you sent in the last day, to know what you have already answered. Read-only — DoneX never sends or deletes mail, or marks it as read. |
 
 (DoneX also requests `openid` + `email` at connect time, only to show which
 Google account is connected.)
@@ -83,10 +93,10 @@ The redirect URI DoneX sent doesn't exactly match one in your OAuth client.
 Check scheme (`https://`), host, and that there's no trailing slash. Local
 dev must use `http://localhost:3000/api/google/callback` exactly.
 
-**`invalid_grant` after it worked fine for a week**
+**"The Google connection expired" (`invalid_grant`) after a week**
 Your OAuth client is still in Testing mode — refresh tokens expire after 7
-days. Go to the OAuth consent screen and **Publish App** (see step 3), then
-reconnect in DoneX Settings.
+days. Go to the OAuth consent screen and **Publish App** (see step 3), then tap
+**Reconnect Google** in DoneX → **Settings** → **Google Calendar & Gmail**.
 
 **`403 access_denied` on the consent screen**
 Your Google account isn't listed as a test user yet (only matters while the

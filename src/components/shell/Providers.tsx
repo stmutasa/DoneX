@@ -2,8 +2,9 @@
 
 import { useEffect } from "react";
 import type { ReactNode } from "react";
-import { SWRConfig } from "swr";
-import { ApiError, fetcher } from "@/lib/api";
+import { SWRConfig, useSWRConfig } from "swr";
+import { ApiError, fetcher, keys } from "@/lib/api";
+import type { Me } from "@/lib/types";
 import { ToastProvider, useToast } from "@/components/ui/Toast";
 import { ConfirmProvider } from "@/components/ui/Confirm";
 import { ThemeProvider } from "./ThemeProvider";
@@ -16,17 +17,20 @@ import "@/hooks/useInstallPrompt";
  *  403 = a partner session touching an owner surface — by design, not news. */
 const SILENT = new Set([401, 403, 409]);
 
-function SWRBridge({ children }: { children: ReactNode }) {
+function SWRBridge({ me, children }: { me?: Me; children: ReactNode }) {
   const toast = useToast();
   return (
     <SWRConfig
       value={{
         fetcher,
+        fallback: me ? { [keys.me()]: me } : {},
         revalidateOnFocus: true,
         shouldRetryOnError: false,
         dedupingInterval: 1500,
         onError: (err: unknown) => {
           if (err instanceof ApiError && SILENT.has(err.status)) return;
+          // The offline banner already says it, once.
+          if (navigator.onLine === false) return;
           if (err instanceof Error) toast.error(err.message);
         },
       }}
@@ -37,6 +41,29 @@ function SWRBridge({ children }: { children: ReactNode }) {
 }
 
 function ServiceWorker() {
+  const { mutate } = useSWRConfig();
+  // On a slow signal the worker answers with a kept copy, and says so here once
+  // the real answer is in and differs.
+  useEffect(() => {
+    const onMessage = (e: MessageEvent) => {
+      const newer: unknown = e.data?.newer;
+      if (typeof newer === "string") void mutate(newer);
+      // A tapped alert loads its page afresh, except where that would drop
+      // words half typed on that very page: there it only asks for what is new.
+      if (typeof e.data?.tapped === "string") {
+        const field = document.activeElement;
+        const typing =
+          window.location.pathname + window.location.search === e.data.tapped &&
+          (field instanceof HTMLInputElement || field instanceof HTMLTextAreaElement) &&
+          field.value !== "";
+        e.ports[0]?.postMessage(typing);
+        if (typing) void mutate(() => true);
+      }
+    };
+    navigator.serviceWorker?.addEventListener("message", onMessage);
+    return () => navigator.serviceWorker?.removeEventListener("message", onMessage);
+  }, [mutate]);
+
   useEffect(() => {
     if (process.env.NODE_ENV !== "production") return;
     if (!("serviceWorker" in navigator)) return;
@@ -55,12 +82,12 @@ function ServiceWorker() {
   return null;
 }
 
-export function Providers({ children }: { children: ReactNode }) {
+export function Providers({ me, children }: { me?: Me; children: ReactNode }) {
   return (
     <ThemeProvider>
       <ToastProvider>
         <ConfirmProvider>
-          <SWRBridge>
+          <SWRBridge me={me}>
             <ServiceWorker />
             <UpdateBanner />
             {children}

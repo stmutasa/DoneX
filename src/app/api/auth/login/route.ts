@@ -76,6 +76,7 @@ export async function POST(req: NextRequest) {
         url: "/today",
       },
       ["owner"],
+      { retry: true },
     );
   }
   if (!role) return NextResponse.json({ error: "Incorrect PIN" }, { status: 401 });

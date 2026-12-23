@@ -3,11 +3,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import useSWR, { useSWRConfig } from "swr";
-import { AnimatePresence } from "framer-motion";
 import { chatApi, fetcher, keys, matchKey, postChatStream } from "@/lib/api";
 import type { ChatMessageRecord, ChatRole, Conversation } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { useAutoGrow } from "@/hooks/useAutoGrow";
+import { useMe } from "@/hooks/useMe";
 import { IconButton } from "@/components/ui/Button";
 import { useToast } from "@/components/ui/Toast";
 import { IconList, IconMic, IconPlus, IconSend, IconStop } from "@/components/ui/icons";
@@ -73,6 +73,7 @@ function settleTools(tools: ToolChipState[]): ToolChipState[] {
 
 export default function AssistantPage() {
   const router = useRouter();
+  const walkMode = useMe()?.features?.walkMode;
   const toast = useToast();
   const { mutate: globalMutate } = useSWRConfig();
 
@@ -378,10 +379,10 @@ export default function AssistantPage() {
             </div>
           ) : null}
 
-          <AnimatePresence initial={false}>
-            {messages.map((m) => (
+          {/* Not in a Presence: a reply gives its messages new ids, and the old ones would stay a moment. */}
+          {messages.map((m) => (
+            <div key={m.id} data-entering="">
               <ChatBubble
-                key={m.id}
                 role={m.role}
                 text={m.text}
                 tools={m.tools}
@@ -389,16 +390,18 @@ export default function AssistantPage() {
                 error={m.error}
                 stopped={m.stopped}
               />
-            ))}
-          </AnimatePresence>
+            </div>
+          ))}
         </div>
       </div>
 
       <div className="shrink-0 border-t border-stroke bg-bg/90 px-3 pt-2.5 backdrop-blur-xl pb-[calc(env(safe-area-inset-bottom,0px)+64px)] lg:pb-4">
         <div className="mx-auto flex w-full max-w-2xl items-end gap-2">
-          <IconButton label="Walk mode" onClick={() => router.push("/voice")}>
-            <IconMic className="h-5 w-5" />
-          </IconButton>
+          {walkMode ? (
+            <IconButton label="Walk mode" onClick={() => router.push("/voice")}>
+              <IconMic className="h-5 w-5" />
+            </IconButton>
+          ) : null}
           <textarea
             ref={textareaRef}
             value={input}

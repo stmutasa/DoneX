@@ -1,6 +1,5 @@
 import type { Metadata, Viewport } from "next";
 import { GeistSans } from "geist/font/sans";
-import { GeistMono } from "geist/font/mono";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -23,13 +22,12 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 1,
   viewportFit: "cover",
-  themeColor: [
-    { media: "(prefers-color-scheme: dark)", color: "#0b0e13" },
-    { media: "(prefers-color-scheme: light)", color: "#f7f5f1" },
-  ],
 };
 
-const themeScript = `(function(){try{var t=localStorage.getItem("donex-theme")||"system";var d=t==="dark"||(t==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);document.documentElement.setAttribute("data-theme",d?"dark":"light");}catch(e){document.documentElement.setAttribute("data-theme","dark");}})();`;
+// Sets the theme before the first paint. The status bar's colour is made here
+// too (ThemeProvider keeps it up to date): Next would put its own back on every
+// move between pages.
+const themeScript = `(function(){var d=true;try{var t=localStorage.getItem("donex-theme")||"system";d=t==="dark"||(t==="system"&&window.matchMedia("(prefers-color-scheme: dark)").matches);}catch(e){}document.documentElement.setAttribute("data-theme",d?"dark":"light");var m=document.createElement("meta");m.name="theme-color";m.content=d?"#0b0e13":"#f7f5f1";document.head.appendChild(m);})();`;
 
 export default function RootLayout({ children }: { children: React.ReactNode }) {
   return (
@@ -37,7 +35,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
       <head>
         <script dangerouslySetInnerHTML={{ __html: themeScript }} />
       </head>
-      <body className={`${GeistSans.variable} ${GeistMono.variable} font-sans`}>
+      <body className={`${GeistSans.variable} font-sans`}>
         {children}
       </body>
     </html>

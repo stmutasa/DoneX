@@ -11,7 +11,8 @@
  * Pure and client-safe.
  */
 import type { SessionRole, Task } from "@/lib/types";
-import { calendarDaysUntil, runtimeZone } from "@/lib/tzLabels";
+import { daysUntil } from "@/lib/deadline";
+import { isOverdueIn, runtimeZone } from "@/lib/tzLabels";
 
 /** At most this many named in one nudge; the rest become "and N more". */
 const NAMED = 2;
@@ -25,24 +26,8 @@ export interface NudgeItem {
   /** who it was tagged for */
   assignedTo: SessionRole;
   /** who did the tagging */
-  createdBy: SessionRole;
+  askedBy: SessionRole;
   daysLate: number;
-}
-
-/**
- * Past its moment — for an all-day task, past the end of that day in `tz`.
- * The server runs in UTC, so the zone has to be the user's, not the
- * process's; without one, the process's zone is used.
- */
-export function pastDue(task: Task, now: Date, tz: string = runtimeZone()): boolean {
-  if (!task.dueAt) return false;
-  const due = new Date(task.dueAt);
-  if (Number.isNaN(due.getTime())) return false;
-  if (task.allDay) {
-    // An all-day task is late once the calendar day it names has ended.
-    return calendarDaysUntil(due, tz, now) < 0;
-  }
-  return due.getTime() < now.getTime();
 }
 
 /**
@@ -51,8 +36,11 @@ export function pastDue(task: Task, now: Date, tz: string = runtimeZone()): bool
  */
 export function daysLate(dueAt: string, now: Date, tz: string = runtimeZone()): number {
   if (Number.isNaN(new Date(dueAt).getTime())) return 0;
-  return Math.max(0, -calendarDaysUntil(dueAt, tz, now));
+  return Math.max(0, -daysUntil(dueAt, tz, now));
 }
+
+/** Who did the tagging; older rows don't say, so whoever added the task. */
+const askedBy = (task: Task): SessionRole => task.assignedBy ?? task.createdBy;
 
 /** Genuinely handed to someone else — tagging yourself is just a note. */
 function delegated(task: Task): boolean {
@@ -61,7 +49,7 @@ function delegated(task: Task): boolean {
     task.status !== "done" &&
     !task.parentId &&
     task.assignedTo !== null &&
-    task.assignedTo !== task.createdBy
+    task.assignedTo !== askedBy(task)
   );
 }
 
@@ -71,7 +59,7 @@ function toItem(task: Task, now: Date, tz: string): NudgeItem {
     title: task.title,
     dueAt: task.dueAt as string,
     assignedTo: task.assignedTo as SessionRole,
-    createdBy: task.createdBy,
+    askedBy: askedBy(task),
     daysLate: daysLate(task.dueAt as string, now, tz),
   };
 }
@@ -96,7 +84,7 @@ export function nudgesFor(args: {
       (t) =>
         delegated(t) &&
         t.assignedTo === role &&
-        pastDue(t, now, tz) &&
+        isOverdueIn(t.dueAt, t.allDay, tz, now) &&
         nudgedDueAt(t.id) !== t.dueAt,
     )
     .map((t) => toItem(t, now, tz))
@@ -118,7 +106,7 @@ export function waitingOn(
   tz: string = runtimeZone(),
 ): NudgeItem[] {
   return tasks
-    .filter((t) => delegated(t) && t.createdBy === role && pastDue(t, now, tz))
+    .filter((t) => delegated(t) && askedBy(t) === role && isOverdueIn(t.dueAt, t.allDay, tz, now))
     .map((t) => toItem(t, now, tz))
     .filter((i) => i.daysLate <= STALE_AFTER_DAYS)
     .sort((a, b) => b.daysLate - a.daysLate);

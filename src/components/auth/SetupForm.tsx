@@ -2,7 +2,6 @@
 
 import { useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
-import { motion } from "framer-motion";
 import { authApi } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
 import { PIN_MIN, PinPad } from "./PinPad";
@@ -50,12 +49,7 @@ export function SetupForm() {
 
   return (
     <div className="w-full max-w-sm">
-      <motion.div
-        initial={{ opacity: 0, y: 14 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-        className="mb-8 text-center"
-      >
+      <div className="mb-8 animate-slide-up text-center">
         <div className="mb-3 text-5xl">🌅</div>
         <h1 className="text-4xl font-semibold tracking-tight text-ink">
           Done<span className="text-sunrise">X</span>
@@ -63,14 +57,9 @@ export function SetupForm() {
         <p className="mx-auto mt-2 max-w-[28ch] text-[15px] leading-relaxed text-muted">
           Your calm, AI-powered companion for everything you mean to get done.
         </p>
-      </motion.div>
+      </div>
 
-      <motion.div
-        initial={{ opacity: 0, y: 18 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ delay: 0.12, duration: 0.5, ease: [0.22, 1, 0.36, 1] }}
-        className="card p-6"
-      >
+      <div className="card animate-slide-up p-6 [animation-delay:120ms]">
         <h2 className="text-center text-[17px] font-semibold tracking-tight text-ink">
           {step === "create" ? "Choose a PIN" : "Confirm your PIN"}
         </h2>
@@ -128,7 +117,7 @@ export function SetupForm() {
         </div>
 
         <p className="mt-5 text-center text-[12px] text-faint">Time zone detected: {tz}</p>
-      </motion.div>
+      </div>
     </div>
   );
 }

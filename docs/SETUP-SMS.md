@@ -5,8 +5,9 @@ texted errands and reminders get AI-triaged alongside email. This uses a
 free automation app on your phone to POST each SMS to a DoneX webhook — no
 third-party SMS service, no phone number sharing.
 
-Your capture token is in DoneX → **Settings** → **Capture** (tap to copy).
-It gates the endpoint: requests without the right token are rejected.
+Your capture token is in DoneX → **Settings** → **SMS capture**, as **Ingest
+token**, with a copy button. It gates the endpoint: requests without the right
+token are rejected.
 
 ## Option A: MacroDroid (recommended, free tier is enough)
 
@@ -80,8 +81,8 @@ text arrived at all.
 
 ## Turning it off
 
-In DoneX → **Settings** → **Capture**, the **Accept forwarded texts** switch is
-the server-side off switch: forwarded texts are rejected with `403` and nothing
+In DoneX → **Settings** → **SMS capture**, the **Accept forwarded texts** switch
+is the server-side off switch: forwarded texts are rejected with `403` and nothing
 reaches your inbox. Your webhook URL and token are kept, so flipping it back on
 resumes an existing phone macro with no re-setup.
 
@@ -95,7 +96,8 @@ missing.
 ## Privacy
 
 Messages go straight from your phone to **your own** DoneX server over
-HTTPS — no intermediary SMS or forwarding service sees the content. The
-endpoint is token-gated; treat the capture token like a password. It's
-visible any time in Settings → Capture, so you can re-check or copy it into
-a new automation if you ever need to rebuild the macro.
+HTTPS — no intermediary SMS or forwarding service sees the content. If you have
+set up an AI key, DoneX sends each text to that provider for a suggestion. The
+endpoint is token-gated; treat the capture token like a password. While the
+switch is on, you can copy it from Settings → SMS capture if you ever need to
+rebuild the macro.

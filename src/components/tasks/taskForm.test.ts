@@ -7,10 +7,11 @@ import {
   changedFields,
   composeDue,
   defaultTime,
-  firstOccurrenceKey,
   isAllDay,
+  mergeState,
   stateFrom,
   todayKey,
+  withDueDate,
   type FormState,
 } from "./taskForm";
 
@@ -116,6 +117,53 @@ describe("a date without a time", () => {
   });
 });
 
+describe("picking a date after the repeat", () => {
+  // Friday the 25th, when the rule had filled in Tuesday the 22nd.
+  const picked = (recurrence: FormState["recurrence"], first = true) =>
+    withDueDate(form({ dueDate: "2026-12-22", dateFromRepeat: first, ruleFollowsDate: first, recurrence }), "2026-12-25");
+
+  it("moves a repeat that only had its own date onto the picked day", () => {
+    expect(picked({ freq: "weekly", interval: 1, byWeekday: [2] })).toMatchObject({
+      dueDate: "2026-12-25",
+      dateFromRepeat: false,
+      recurrence: { freq: "weekly", interval: 1, byWeekday: [5] },
+    });
+    expect(picked({ freq: "monthly", interval: 3, byMonthDay: 22 }).recurrence).toMatchObject({
+      interval: 3,
+      byMonthDay: 25,
+    });
+  });
+
+  it("keeps moving it while a date is typed, which reports one after nearly every key", () => {
+    const typed = ["2026-01-22", "2026-12-22", "2026-12-02", "0002-12-25", "0202-12-25", "2026-12-25"];
+    const end = (recurrence: FormState["recurrence"]) =>
+      typed.reduce(withDueDate, form({ dueDate: "2026-12-22", dateFromRepeat: true, ruleFollowsDate: true, recurrence })).recurrence;
+    expect(end({ freq: "weekly", interval: 1, byWeekday: [2] })?.byWeekday).toEqual([5]);
+    expect(end({ freq: "monthly", interval: 1, byMonthDay: 22 })?.byMonthDay).toBe(25);
+  });
+
+  it("leaves days chosen on purpose, and a repeat that had a date, alone", () => {
+    const twice = { freq: "weekly" as const, interval: 1, byWeekday: [1, 3] };
+    expect(picked(twice).recurrence).toEqual(twice);
+    const tuesdays = { freq: "weekly" as const, interval: 1, byWeekday: [2] };
+    expect(picked(tuesdays, false).recurrence).toEqual(tuesdays);
+  });
+});
+
+describe("mergeState", () => {
+  it("takes in what changed elsewhere and keeps what was typed here", () => {
+    const base = form({ notes: "milk", priority: 0, tags: ["shop"] });
+    const mine = { ...base, title: "Pay the rent" };
+    const theirs = { ...base, notes: "milk\neggs", priority: 2 as const, tags: ["shop", "soon"] };
+    expect(mergeState(mine, base, theirs)).toEqual({ ...theirs, title: "Pay the rent" });
+  });
+
+  it("keeps mine where both changed the same field", () => {
+    const base = form({ notes: "milk" });
+    expect(mergeState({ ...base, notes: "bread" }, base, { ...base, notes: "eggs" }).notes).toBe("bread");
+  });
+});
+
 describe("changedFields", () => {
   const stored = task({ dueAt: isoFromLocal("2026-10-26", "00:00", NY), allDay: true });
   beforeEach(() => setDisplayTimeZone(NY));
@@ -169,34 +217,6 @@ describe("changedFields", () => {
       recurrence: { freq: "weekly" as const, interval: 1, byWeekday: [1] },
     };
     expect(changedFields(buildDraft(base, NY), buildDraft(same, NY))).toEqual({});
-  });
-});
-
-describe("firstOccurrenceKey", () => {
-  // 2026-10-27 is a Tuesday.
-  const today = "2026-10-27";
-
-  it("daily and yearly start today", () => {
-    expect(firstOccurrenceKey({ freq: "daily" }, today)).toBe(today);
-    expect(firstOccurrenceKey({ freq: "yearly" }, today)).toBe(today);
-  });
-
-  it("weekly starts on the next chosen weekday", () => {
-    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [2] }, today)).toBe(today);
-    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [1] }, today)).toBe("2026-11-02");
-    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [1, 4] }, today)).toBe("2026-10-29");
-    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [] }, today)).toBe(today);
-  });
-
-  it("monthly starts on the next matching day, clamped to the month", () => {
-    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 27 }, today)).toBe(today);
-    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 30 }, today)).toBe("2026-10-30");
-    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 15 }, today)).toBe("2026-11-15");
-    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 31 }, "2026-11-05")).toBe("2026-11-30");
-    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 10 }, "2026-12-20")).toBe("2027-01-10");
-    expect(firstOccurrenceKey({ freq: "monthly", interval: 3, byMonthDay: 1 }, today)).toBe(
-      "2026-11-01",
-    );
   });
 });
 

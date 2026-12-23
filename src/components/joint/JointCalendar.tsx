@@ -8,18 +8,21 @@ import type { CalendarEvent, Task } from "@/lib/types";
 import { hueSoftVar, hueVar, normalizeJointColor, type JointColorId } from "@/lib/jointColors";
 import { dayHeading, timeLabel } from "@/lib/format";
 import {
-  byStart,
-  covers,
   dateOf,
   dayKeyOf,
+  itemsByDay,
   keyOf,
   layoutLanes,
   segmentOn,
   spanOf,
+  type DayItems,
   type Segment,
 } from "@/lib/calendarDays";
 import { addDaysToDateKey, cn } from "@/lib/utils";
+import { useDisplayTimeZone } from "@/hooks/useDisplayTimeZone";
+import { useNow } from "@/hooks/useNow";
 import { useIsWideScreen } from "@/hooks/useMediaQuery";
+import { useMe } from "@/hooks/useMe";
 import { Segmented } from "@/components/ui/Segmented";
 import { Sheet } from "@/components/ui/Sheet";
 import { SkeletonRows } from "@/components/ui/Misc";
@@ -38,6 +41,9 @@ interface Payload {
   /** the local date the window starts on, as asked for */
   fromKey?: string;
 }
+
+/** What each day on screen holds, keyed and ordered by date. */
+type ByDay = Map<string, DayItems<Entry, Task>>;
 
 /** Each person's resolved color, defaults blue (owner) / pink (partner). */
 interface WhoColors {
@@ -114,13 +120,6 @@ function whenOf(e: CalendarEvent): string {
   return `${day(e.start)} ${timeLabel(e.start)} – ${day(e.end)} ${timeLabel(e.end)}`;
 }
 
-interface Selected {
-  title: string;
-  who: Entry["who"];
-  when: string;
-  location: string | null;
-}
-
 /**
  * The couple calendar: an agenda list, a week grid, or a month grid, over a
  * window you can walk forwards and back. `mode` is owned by the page so a
@@ -142,39 +141,16 @@ export function JointCalendar({
     partner: normalizeJointColor(colors?.partner, "pink"),
   };
 
-  const [today, setToday] = useState<string | null>(null);
-  const [anchor, setAnchor] = useState<string | null>(null);
-  const [selected, setSelected] = useState<Selected | null>(null);
-  const todayRef = useRef<string | null>(null);
-
-  // Resolved after mount so server and first client render agree, then kept
-  // current: an installed app can sit open across midnight.
-  useEffect(() => {
-    const sync = () => {
-      const key = keyOf(new Date());
-      const prev = todayRef.current;
-      if (prev === key) return;
-      todayRef.current = key;
-      setToday(key);
-      // Move along with the date only if you were looking at today.
-      setAnchor((a) => (a === null || a === prev ? key : a));
-    };
-    const onVisible = () => {
-      if (document.visibilityState === "visible") sync();
-    };
-    sync();
-    const id = window.setInterval(sync, 60_000);
-    document.addEventListener("visibilitychange", onVisible);
-    window.addEventListener("focus", sync);
-    return () => {
-      window.clearInterval(id);
-      document.removeEventListener("visibilitychange", onVisible);
-      window.removeEventListener("focus", sync);
-    };
-  }, []);
+  const now = useNow();
+  const today = now && keyOf(now);
+  /** Where you have walked to; null follows today, over midnight too. */
+  const [walked, setWalked] = useState<string | null>(null);
+  const anchor = walked ?? today;
+  const goTo = (key: string) => setWalked(key === today ? null : key);
+  const [selected, setSelected] = useState<Entry | null>(null);
 
   const { from, days } = rangeFor(mode, anchor ?? "1970-01-01");
-  const { data, error, isLoading, mutate } = useSWR<Payload>(
+  const { data, error, mutate } = useSWR<Payload>(
     anchor ? `/api/joint/calendar?from=${from}&days=${days}` : null,
     fetcher,
     { refreshInterval: 5 * 60_000, keepPreviousData: true },
@@ -183,11 +159,26 @@ export function JointCalendar({
   const stale = !!data && data.fromKey !== undefined && (data.fromKey !== from || data.days !== days);
   const failed = !!error && (!data || stale);
 
+  // The agenda keeps showing the window it has; a grid already draws the new one.
+  const start = mode === "agenda" ? (data?.fromKey ?? from) : from;
+  const length = mode === "agenda" ? (data?.days ?? days) : days;
+  const zone = useDisplayTimeZone();
+  const byDay = useMemo(
+    () =>
+      itemsByDay(
+        Array.from({ length }, (_, i) => addDaysToDateKey(start, i)),
+        data?.events ?? [],
+        data?.tasks ?? [],
+      ),
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- all-day tasks are read in `zone`
+    [data, start, length, zone],
+  );
+
   const whoName = (w: Entry["who"]) => (w === "partner" ? names.partner : names.owner);
   const atToday = !!today && !!anchor && rangeFor(mode, anchor).from === rangeFor(mode, today).from;
 
   const openDayInWeek = (key: string) => {
-    setAnchor(key);
+    goTo(key);
     onModeChange("week");
   };
 
@@ -200,8 +191,8 @@ export function JointCalendar({
         onModeChange={onModeChange}
         label={anchor ? rangeLabel(mode, anchor) : ""}
         atToday={atToday}
-        onStep={(dir) => setAnchor((a) => (a ? stepAnchor(mode, a, dir) : a))}
-        onToday={() => setAnchor(today)}
+        onStep={(dir) => anchor && goTo(stepAnchor(mode, anchor, dir))}
+        onToday={() => setWalked(null)}
       />
 
       {(failed ? [] : (data?.warnings ?? [])).map((w) => (
@@ -227,24 +218,32 @@ export function JointCalendar({
             Try again
           </button>
         </div>
-      ) : isLoading && !data ? (
+      ) : !data ? (
         <SkeletonRows rows={4} />
       ) : (
         <div className={cn("transition-opacity", stale && "opacity-60")} aria-busy={stale || undefined}>
           {mode === "week" ? (
-            <WeekGrid data={data} from={from} today={today} onPick={setSelected} whoName={whoName} colors={who} />
+            <WeekGrid
+              byDay={byDay}
+              from={from}
+              today={today}
+              // From all that is loaded, so that the row stays put between weeks.
+              hasAllDay={!!data && (data.tasks.length > 0 || data.events.some((e) => e.allDay))}
+              onPick={setSelected}
+              whoName={whoName}
+              colors={who}
+            />
           ) : mode === "month" ? (
             <MonthGrid
-              data={data}
-              from={from}
-              anchor={anchor}
+              byDay={byDay}
+              month={dateOf(anchor ?? from).getMonth()}
               today={today}
               onPick={setSelected}
               onOpenDay={openDayInWeek}
               colors={who}
             />
           ) : (
-            <Agenda data={data} from={data?.fromKey ?? from} days={data?.days ?? days} colors={who} />
+            <Agenda byDay={byDay} colors={who} />
           )}
         </div>
       )}
@@ -256,7 +255,7 @@ export function JointCalendar({
               <span className="h-2.5 w-2.5 rounded-full" style={dotStyle(who[selected.who])} />
               {whoName(selected.who)}
             </p>
-            <p className="text-muted">{selected.when}</p>
+            <p className="text-muted">{whenOf(selected)}</p>
             {selected.location ? <p className="text-muted">📍 {selected.location}</p> : null}
           </div>
         ) : null}
@@ -316,7 +315,7 @@ function Toolbar({
         </button>
       </div>
 
-      <p className="order-last w-full truncate text-[15px] font-semibold tracking-tight text-ink sm:order-none sm:w-auto sm:flex-1">
+      <p className="order-last w-full truncate text-[15px] font-semibold tracking-tight text-ink sm:order-none sm:w-auto sm:flex-auto">
         {label}
       </p>
 
@@ -332,7 +331,7 @@ function Toolbar({
       <Segmented
         size="sm"
         ariaLabel="Calendar style"
-        className="w-auto min-w-[210px] max-w-[280px]"
+        className="!w-auto min-w-[210px] max-w-[280px]"
         value={mode}
         onChange={onModeChange}
         options={[
@@ -356,53 +355,22 @@ function agendaTime(e: Entry, key: string): string {
   return "all day";
 }
 
-function Agenda({
-  data,
-  from,
-  days,
-  colors,
-}: {
-  data: Payload | undefined;
-  from: string;
-  days: number;
-  colors: WhoColors;
-}) {
-  const byDay = useMemo(() => {
-    const map = new Map<string, { events: Entry[]; tasks: Task[] }>();
-    const stretch = Array.from({ length: days }, (_, i) => addDaysToDateKey(from, i));
-    // Under every day it covers in this stretch, not just the day it started.
-    for (const e of data?.events ?? []) {
-      const { first, last } = spanOf(e);
-      for (const key of stretch) {
-        if (key < first || key > last) continue;
-        const bucket = map.get(key) ?? { events: [], tasks: [] };
-        bucket.events.push(e);
-        map.set(key, bucket);
-      }
-    }
-    for (const bucket of map.values()) bucket.events.sort(byStart);
-    for (const t of data?.tasks ?? []) {
-      if (!t.dueAt) continue;
-      const key = dayKeyOf(t.dueAt);
-      const bucket = map.get(key) ?? { events: [], tasks: [] };
-      bucket.tasks.push(t);
-      map.set(key, bucket);
-    }
-    return [...map.entries()].sort(([a], [b]) => a.localeCompare(b));
-  }, [data, from, days]);
+function Agenda({ byDay, colors }: { byDay: ByDay; colors: WhoColors }) {
+  const owner = useMe()?.role !== "partner";
+  const filled = [...byDay].filter(([, day]) => day.events.length + day.tasks.length > 0);
 
-  if (byDay.length === 0) {
+  if (filled.length === 0) {
     return (
       <p className="rounded-2xl border border-stroke bg-elev px-4 py-6 text-center text-[14px] text-muted">
-        Nothing on either calendar in this stretch. Use the arrows to look further ahead, or add
-        feeds in Settings → Shared list.
+        Nothing on either calendar in this stretch. Use the arrows to look further ahead
+        {owner ? ", or add calendars in Settings → Shared list" : ""}.
       </p>
     );
   }
 
   return (
     <div className="space-y-4">
-      {byDay.map(([key, bucket]) => (
+      {filled.map(([key, bucket]) => (
         <section key={key}>
           <p className="mb-1.5 px-1 text-[12px] font-semibold uppercase tracking-[0.08em] text-faint">
             {dayHeading(key)}
@@ -432,14 +400,7 @@ function Agenda({
                 <span className="w-[74px] shrink-0 text-[12.5px] tabular-nums text-muted">
                   {t.allDay ? "task" : timeLabel(t.dueAt!)}
                 </span>
-                <span
-                  className={cn(
-                    "min-w-0 flex-1 truncate text-[14px] text-ink",
-                    t.status === "done" && "line-through opacity-60",
-                  )}
-                >
-                  {t.title}
-                </span>
+                <span className="min-w-0 flex-1 truncate text-[14px] text-ink">{t.title}</span>
               </div>
             ))}
           </div>
@@ -459,17 +420,19 @@ const GUTTER_PX_PHONE = 44;
 const GUTTER_PX_WIDE = 60;
 
 function WeekGrid({
-  data,
+  byDay,
   from,
   today,
+  hasAllDay,
   onPick,
   whoName,
   colors,
 }: {
-  data: Payload | undefined;
+  byDay: ByDay;
   from: string;
   today: string | null;
-  onPick: (s: Selected) => void;
+  hasAllDay: boolean;
+  onPick: (e: Entry) => void;
   whoName: (w: Entry["who"]) => string;
   colors: WhoColors;
 }) {
@@ -478,24 +441,18 @@ function WeekGrid({
   const gutterPx = wide ? GUTTER_PX_WIDE : GUTTER_PX_PHONE;
   const scroller = useRef<HTMLDivElement>(null);
 
-  const days = useMemo(() => Array.from({ length: 7 }, (_, i) => addDaysToDateKey(from, i)), [from]);
-
-  const { timed, allDay } = useMemo(() => {
-    const timedOut: Entry[] = [];
-    const allDayOut: Entry[] = [];
-    for (const e of data?.events ?? []) (e.allDay ? allDayOut : timedOut).push(e);
-    return { timed: timedOut, allDay: allDayOut.sort(byStart) };
-  }, [data]);
-
   // Each day's share of the timed events: one that runs past midnight is
   // drawn in every column it reaches, cut at the day's edges.
   const segmentsByDay = useMemo(
     () =>
-      days.map((key) => {
-        const segments = timed.map((e) => segmentOn(e, key)).filter((x): x is Segment<Entry> => x !== null);
+      [...byDay].map(([key, day]) => {
+        const segments = day.events
+          .filter((e) => !e.allDay)
+          .map((e) => segmentOn(e, key))
+          .filter((x): x is Segment<Entry> => x !== null);
         return { key, segments, lanes: layoutLanes(segments) };
       }),
-    [days, timed],
+    [byDay],
   );
 
   // The whole day is drawn and the grid scrolls, like every desktop calendar —
@@ -509,13 +466,26 @@ function WeekGrid({
   }, [segmentsByDay]);
 
   useEffect(() => {
+    const el = scroller.current;
+    if (!el) return;
     // a few pixels of slack so the first hour label clears the sticky header
-    if (scroller.current) scroller.current.scrollTop = Math.max(0, firstHour * hourPx - 10);
+    const open = () => {
+      el.scrollTop = Math.max(0, firstHour * hourPx - 10);
+    };
+    open();
+    if (el.clientHeight > 0) return;
+    // Mounted behind the List tab, where nothing can scroll: place it once shown.
+    const seen = new ResizeObserver(() => {
+      if (el.clientHeight === 0) return;
+      open();
+      seen.disconnect();
+    });
+    seen.observe(el);
+    return () => seen.disconnect();
   }, [firstHour, hourPx, from]);
 
   const hours = Array.from({ length: 24 }, (_, i) => i);
   const cols = { gridTemplateColumns: `${gutterPx}px repeat(7, minmax(0, 1fr))` };
-  const hasAllDay = allDay.length + (data?.tasks.length ?? 0) > 0;
 
   return (
     <div
@@ -526,7 +496,7 @@ function WeekGrid({
       <div className="sticky top-0 z-20 border-b border-stroke bg-elev">
         <div className="grid" style={cols}>
           <span />
-          {days.map((key) => {
+          {[...byDay.keys()].map((key) => {
             const d = dateOf(key);
             return (
               <div key={key} className="flex flex-col items-center gap-0.5 border-l border-stroke py-2">
@@ -550,16 +520,13 @@ function WeekGrid({
         {hasAllDay ? (
           <div className="grid border-t border-stroke" style={cols}>
             <span className="py-1 pr-1 text-right text-[9px] uppercase text-faint">all day</span>
-            {days.map((key) => {
-              const chips = allDay.filter((e) => covers(e, key));
-              const dayTasks = (data?.tasks ?? []).filter((t) => t.dueAt && dayKeyOf(t.dueAt) === key);
-              return (
+            {[...byDay].map(([key, day]) => (
                 <div key={key} className="min-h-[24px] space-y-0.5 border-l border-stroke p-0.5">
-                  {chips.map((e) => (
+                  {day.events.filter((e) => e.allDay).map((e) => (
                     <button
                       key={e.id}
                       type="button"
-                      onClick={() => onPick({ title: e.title, who: e.who, when: whenOf(e), location: e.location })}
+                      onClick={() => onPick(e)}
                       className={cn(
                         "block w-full truncate rounded border-l-2 px-1 py-0.5 text-left leading-tight text-ink",
                         wide ? "text-[11.5px]" : "text-[9.5px]",
@@ -569,22 +536,20 @@ function WeekGrid({
                       {e.title}
                     </button>
                   ))}
-                  {dayTasks.map((t) => (
+                  {day.tasks.map((t) => (
                     <span
                       key={t.id}
                       title={t.title}
                       className={cn(
                         "block w-full truncate rounded border-l-2 border-stroke-strong bg-sunken px-1 py-0.5 leading-tight text-muted",
                         wide ? "text-[11.5px]" : "text-[9.5px]",
-                        t.status === "done" && "line-through opacity-60",
                       )}
                     >
                       ✓ {t.title}
                     </span>
                   ))}
                 </div>
-              );
-            })}
+            ))}
           </div>
         ) : null}
       </div>
@@ -631,14 +596,7 @@ function WeekGrid({
                   <button
                     key={e.id}
                     type="button"
-                    onClick={() =>
-                      onPick({
-                        title: e.title,
-                        who: e.who,
-                        when: whenOf(e),
-                        location: e.location,
-                      })
-                    }
+                    onClick={() => onPick(e)}
                     className={cn(
                       "absolute overflow-hidden rounded-md border-l-2 px-1.5 py-1 text-left leading-tight text-ink",
                       wide ? "text-[11.5px]" : "text-[9.5px]",
@@ -670,12 +628,7 @@ function WeekGrid({
 }
 
 function NowLine({ hourPx }: { hourPx: number }) {
-  const [now, setNow] = useState<Date | null>(null);
-  useEffect(() => {
-    setNow(new Date());
-    const id = window.setInterval(() => setNow(new Date()), 60_000);
-    return () => window.clearInterval(id);
-  }, []);
+  const now = useNow();
   if (!now) return null;
   const h = now.getHours() + now.getMinutes() / 60;
   return (
@@ -691,49 +644,22 @@ function NowLine({ hourPx }: { hourPx: number }) {
 const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
 
 function MonthGrid({
-  data,
-  from,
-  anchor,
+  byDay,
+  month,
   today,
   onPick,
   onOpenDay,
   colors,
 }: {
-  data: Payload | undefined;
-  from: string;
-  anchor: string | null;
+  byDay: ByDay;
+  month: number;
   today: string | null;
-  onPick: (s: Selected) => void;
+  onPick: (e: Entry) => void;
   onOpenDay: (key: string) => void;
   colors: WhoColors;
 }) {
   const wide = useIsWideScreen();
-  const cells = useMemo(() => Array.from({ length: 42 }, (_, i) => addDaysToDateKey(from, i)), [from]);
-  const shownMonth = dateOf(anchor ?? from).getMonth();
   const perDay = wide ? 4 : 2;
-
-  // An event sits in every cell it covers, not only the one it starts in.
-  const byDay = useMemo(() => {
-    const map = new Map<string, Entry[]>();
-    for (const e of data?.events ?? []) {
-      const { first, last } = spanOf(e);
-      for (const key of cells) {
-        if (first <= key && key <= last) map.set(key, [...(map.get(key) ?? []), e]);
-      }
-    }
-    for (const list of map.values()) list.sort(byStart);
-    return map;
-  }, [data, cells]);
-
-  const tasksByDay = useMemo(() => {
-    const map = new Map<string, Task[]>();
-    for (const t of data?.tasks ?? []) {
-      if (!t.dueAt) continue;
-      const key = dayKeyOf(t.dueAt);
-      map.set(key, [...(map.get(key) ?? []), t]);
-    }
-    return map;
-  }, [data]);
 
   return (
     <div className="overflow-hidden rounded-2xl border border-stroke bg-elev">
@@ -745,12 +671,10 @@ function MonthGrid({
         ))}
       </div>
       <div className="grid grid-cols-7">
-        {cells.map((key, i) => {
+        {[...byDay].map(([key, { events, tasks }], i) => {
           const d = dateOf(key);
-          const events = byDay.get(key) ?? [];
-          const tasks = tasksByDay.get(key) ?? [];
           const items = events.length + tasks.length;
-          const outside = d.getMonth() !== shownMonth;
+          const outside = d.getMonth() !== month;
           return (
             <div
               key={key}
@@ -781,19 +705,12 @@ function MonthGrid({
                   <button
                     key={e.id}
                     type="button"
-                    onClick={() =>
-                      onPick({
-                        title: e.title,
-                        who: e.who,
-                        when: whenOf(e),
-                        location: e.location,
-                      })
-                    }
+                    onClick={() => onPick(e)}
                     className="flex w-full items-center gap-1 rounded px-1 py-0.5 text-left text-[10.5px] leading-tight text-ink transition-colors hover:bg-sunken xl:text-[11.5px]"
                   >
                     <span className="h-1.5 w-1.5 shrink-0 rounded-full" style={dotStyle(colors[e.who])} />
                     {!e.allDay && dayKeyOf(e.start) === key ? (
-                      <span className="shrink-0 tabular-nums text-muted">{timeLabel(e.start)}</span>
+                      <span className="hidden shrink-0 tabular-nums text-muted xl:inline">{timeLabel(e.start)}</span>
                     ) : null}
                     <span className="min-w-0 flex-1 truncate">{e.title}</span>
                   </button>
@@ -802,10 +719,7 @@ function MonthGrid({
                   <span
                     key={t.id}
                     title={t.title}
-                    className={cn(
-                      "flex w-full items-center gap-1 rounded px-1 py-0.5 text-[10.5px] leading-tight text-muted xl:text-[11.5px]",
-                      t.status === "done" && "line-through opacity-60",
-                    )}
+                    className="flex w-full items-center gap-1 rounded px-1 py-0.5 text-[10.5px] leading-tight text-muted xl:text-[11.5px]"
                   >
                     ✓ <span className="min-w-0 flex-1 truncate">{t.title}</span>
                   </span>
@@ -814,9 +728,11 @@ function MonthGrid({
                   <button
                     type="button"
                     onClick={() => onOpenDay(key)}
+                    aria-label={`${items - perDay} more on ${key}`}
                     className="px-1 text-[10.5px] font-medium text-accent hover:underline"
                   >
-                    +{items - perDay} more
+                    +{items - perDay}
+                    {wide ? " more" : null}
                   </button>
                 ) : null}
               </div>

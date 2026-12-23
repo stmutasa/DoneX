@@ -1,3 +1,5 @@
+import { TZDate } from "@date-fns/tz";
+import { format } from "date-fns";
 import type { AssistantContext } from "@/lib/ai/context";
 
 export const JSON_SYSTEM =
@@ -52,8 +54,8 @@ export function briefingPrompt(input: {
 
 DATE: ${input.dateLocal} (${input.ctx.weekday}), local time ${input.ctx.timeLabel} in ${input.ctx.tz}
 
-DUE TODAY
-${input.dueToday || "(nothing due today)"}
+ON TODAY'S LIST (due today + live deadlines)
+${input.dueToday || "(nothing)"}
 
 OVERDUE
 ${input.overdue || "(nothing overdue)"}
@@ -96,10 +98,9 @@ NUMBERS (already computed — do not restate them incorrectly)
 Completed ${input.completedCount} · created ${input.createdCount} · current streak ${input.streak} day(s) · ${input.openNow} open now · ${input.overdueNow} overdue now.
 
 Return JSON exactly like:
-{"bestDay": string|null, "narrative": string, "suggestions": [string]}
+{"narrative": string, "suggestions": [string]}
 
 Rules:
-- "bestDay" is the YYYY-MM-DD date with the strongest output, or null when nothing was completed.
 - "narrative" is 3–5 sentences, specific, referencing actual accomplishments by name. Honest — if the week was thin, say so kindly. No markdown, no lists, no emojis.
 - "suggestions" holds 2–4 short actionable strings (max 12 words each) for next week, grounded in what actually happened.`;
 }
@@ -146,7 +147,7 @@ export function triagePrompt(input: {
   todayKey: string;
   weekday: string;
   tz: string;
-  openTasksDigest: string;
+  openTasks: string;
   projectNames: string[];
   tags: string[];
   sentDigest: string;
@@ -178,28 +179,29 @@ Rules:
 - "reason": at most 90 characters, plain words.
 - task.title: imperative, at most 80 characters, no trailing punctuation.
 - task.summary: 1–2 sentences, at most 300 characters, saying what the sender actually wants and the details the title had to drop — amounts, dates, reference or order numbers, the place, who is waiting on what. Write it to the user about the sender ("Ana needs the signed form before the 14th"), never as a re-greeting, and never repeat the title alone. Say "no further detail" only when the item genuinely carries none.
-- update.dueAtLocal: "YYYY-MM-DD HH:mm" (or "YYYY-MM-DD" for a whole day) ONLY when the item names a new concrete date or time — resolve it against ${input.todayKey} in ${input.tz}. Otherwise null.
+- Dates the item names are in ${input.tz}, and words like "tomorrow", "tonight" or "Friday" count from the day it was RECEIVED, never from TODAY — an item can wait before you see it. Keep such a date even when it has already gone by.
+- update.dueAtLocal: "YYYY-MM-DD HH:mm" (or "YYYY-MM-DD" for a whole day) ONLY when the item names a new concrete date or time. Otherwise null.
 - task.dueAtLocal is REQUIRED. Every task gets a deadline, even when the item gives none:
-  • The item names a date or time → use it, resolved against ${input.todayKey} in ${input.tz}, as "YYYY-MM-DD HH:mm" or "YYYY-MM-DD", and set task.deadlineBasis to "stated".
-  • It doesn't → pick the day a sensible, organised person would aim to have it done by, as "YYYY-MM-DD", set task.deadlineBasis to "inferred", and give the reason in task.deadlineWhy (at most 80 characters, plain words, e.g. "Ana is waiting on an answer — two days is polite"). Typical horizons counted from ${input.todayKey}:
+  • The item names a date or time → use it, as "YYYY-MM-DD HH:mm" or "YYYY-MM-DD", and set task.deadlineBasis to "stated".
+  • It doesn't → pick the day a sensible, organised person would aim to have it done by, as "YYYY-MM-DD", set task.deadlineBasis to "inferred", and give the reason in task.deadlineWhy (at most 80 characters, plain words, e.g. "Ana is waiting on an answer — two days is polite"). Typical horizons, counted from TODAY:
       – someone is waiting on a reply, a yes/no or a quick answer: 1–2 days
       – a form, document or signature to send back; a call to make; something to book or schedule: 3–5 days
       – an errand, a purchase, a household job: about a week
       – a renewal, application or anything with an expiry: about two weeks before it expires
       – reading, research, "when you get a chance": about two weeks
-    Lean earlier when someone is waiting on the user, later when no one is. Never before ${input.todayKey}, never more than 30 days out, and ${input.todayKey} itself only when the item is plainly same-day.
+    Lean earlier when someone is waiting on the user, later when no one is. Never before TODAY, never more than 30 days out, and TODAY itself only when the item is plainly same-day.
   • Leave task.deadlineWhy "" when the date is stated.
 - task.dueKind: "by" when the date is a deadline (pay by, submit by, RSVP by, expires on) and for EVERY inferred date — doable any day up to then. "on" only for a stated moment something happens (an appointment, a pickup, an event).
 - task.priority is REQUIRED and is 1, 2 or 3 — never 0 for a task. Judge it from what happens if it slips, who is waiting, and how soon it is due:
     3 = due within about 3 days AND slipping costs money, a fee or penalty, a health, legal or safety problem, or leaves someone stuck
-    2 = a real person is waiting on it, or slipping has a real consequence, or it is due within about 2 weeks
+    2 = a real person is waiting on it, or slipping has a real consequence
     1 = no one is waiting and little happens if it slips
 - update.priority: 0–3 only when the item changes how urgent that task is; otherwise null.
 - task.projectName: one of THEIR PROJECTS when it obviously fits, else null. Never invent one.
 - task.tags: at most 3, lowercase; prefer THEIR TAGS, or [] when none fit.`;
 
   const context = `THE USER'S OPEN TASKS (for duplicate/update detection)
-${input.openTasksDigest || "(none)"}
+${input.openTasks || "(none)"}
 
 MAIL THE USER SENT IN THE LAST DAY (what they've already handled or promised)
 ${input.sentDigest || "(none)"}
@@ -208,14 +210,20 @@ THEIR PROJECTS: ${input.projectNames.join(", ") || "(none)"}
 THEIR TAGS: ${input.tags.join(", ") || "(none)"}`;
 
   const item = `SOURCE: ${input.source}${input.fromLabel ? ` from ${input.fromLabel}` : ""}
-RECEIVED: ${input.receivedAt}
-
+RECEIVED: ${receivedLabel(input.receivedAt, input.tz)}
+${input.source === "gmail" ? "This is only the subject and the first lines of the email: a date or a detail may be further down, so don't say there is none.\n" : ""}
 ITEM
 """
 ${input.content.slice(0, 4000)}
 """`;
 
   return { instructions, context, item };
+}
+
+/** "Monday 2026-11-09 21:00", on the user's clock; as stored when it isn't a date. */
+function receivedLabel(iso: string, tz: string): string {
+  const at = new Date(iso);
+  return Number.isNaN(at.getTime()) ? iso : format(new TZDate(at, tz), "EEEE yyyy-MM-dd HH:mm");
 }
 
 export interface TriagePromptParts {
@@ -270,6 +278,8 @@ export function weekAheadPrompt(input: {
   mine: string;
   ours: string;
   events: string;
+  /** a calendar that couldn't be read, in words; "" when both were */
+  unread: string;
   theirCount: number;
 }): string {
   return `Write ${input.personName} a Sunday-evening look at the week ahead for the list and calendar they share with ${input.partnerName}. It arrives as a phone notification.
@@ -282,8 +292,8 @@ ${input.mine || "(none)"}
 ON THE SHARED LIST, CLAIMED BY NEITHER OF YOU
 ${input.ours || "(none)"}
 
-BOTH CALENDARS THIS WEEK
-${input.events || "(nothing booked)"}
+BOTH CALENDARS THIS WEEK (marked with whose each one is)
+${input.events || (input.unread ? "(nothing readable)" : "(nothing booked)")}${input.unread ? `\n${input.unread} Its events are missing above: say so, and don't call the week clear.` : ""}
 
 ${input.partnerName} is carrying ${input.theirCount} task${input.theirCount === 1 ? "" : "s"} of their own.
 
@@ -292,7 +302,7 @@ Return JSON exactly like: {"digest": string}
 Rules:
 - At most 300 characters, 2–3 sentences.
 - Say what the week actually looks like: the busy day, anything late, what to get moving on early.
-- Name specific tasks and events; counts are for the rest.
+- Name specific tasks and events; counts are for the rest. An event of ${input.partnerName}'s is theirs, not something for the reader to attend.
 - You may say how many ${input.partnerName} is carrying, but you have not been told what they are — never invent or imply their contents.
 - Second person, plain and warm, no greeting, no sign-off, no emoji.
 - If there is nothing much on, say so in a sentence rather than padding.`;

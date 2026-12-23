@@ -84,8 +84,7 @@ export const SETTINGS_GROUPS: SectionGroup[] = [
         slug: "appearance",
         title: "Appearance",
         icon: IconSun,
-        subtitle: (s) =>
-          `${s.theme === "system" ? "System theme" : s.theme === "dark" ? "Dark theme" : "Light theme"} · install app`,
+        subtitle: () => "Theme · install app",
         render: () => <AppearanceSection />,
       },
     ],
@@ -132,8 +131,12 @@ export const SETTINGS_GROUPS: SectionGroup[] = [
         icon: IconCalendar,
         subtitle: (s, g) =>
           g?.connected
-            ? `${g.email ?? "Connected"}${s.google.gmailScanEnabled ? " · scanning hourly" : ""}`
-            : "Not connected",
+            ? s.google.gmailScanEnabled && g.gmailScan.error
+              ? "Last Gmail scan failed — tap to see why"
+              : `${g.email ?? "Connected"}${s.google.gmailScanEnabled ? " · scanning hourly" : ""}`
+            : g?.expired
+              ? "Connection expired — tap to reconnect"
+              : "Not connected",
         render: (s, m) => <GoogleSection settings={s} mutate={m} />,
       },
       {
@@ -211,7 +214,7 @@ export const SETTINGS_GROUPS: SectionGroup[] = [
         slug: "data",
         title: "Data",
         icon: IconDownload,
-        subtitle: () => "Export & import everything",
+        subtitle: () => "Export or import your lists as a file",
         render: () => <DataSection />,
       },
       {

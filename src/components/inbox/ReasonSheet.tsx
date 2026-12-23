@@ -12,7 +12,7 @@ const COPY: Record<ReasonMode, { title: string; prompt: string; cta: string; hin
     title: "Dismiss because…",
     prompt: "Why doesn’t this belong here? Your words become a rule the triage follows.",
     cta: "Dismiss & teach",
-    hint: "e.g. “I never act on LinkedIn invites” or “school newsletters go straight to my wife”",
+    hint: "e.g. “I never act on LinkedIn invites” or “school newsletters are my partner’s”",
   },
   restore: {
     title: "Bring it back & teach",

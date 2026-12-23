@@ -13,8 +13,9 @@ import path from "path";
 import zlib from "zlib";
 import { TZDate } from "@date-fns/tz";
 import { format } from "date-fns";
-import { alignSubtaskSpaces, dropStoredKeys, getDb } from "@/lib/db";
-import { settingsRepo, tableColumns } from "@/lib/db/repos";
+import { dropStoredKeys, getDb, mendTasks } from "@/lib/db";
+import { settingsRepo, tableColumns, tasksRepo } from "@/lib/db/repos";
+import type { AppSettings } from "@/lib/types";
 import { localDateKey, nowIso } from "@/lib/utils";
 
 /** Everything worth carrying forward. Sessions and push subscriptions are
@@ -44,7 +45,7 @@ export interface SnapshotManifest {
   app: "DoneX";
   version: 2;
   createdAt: string;
-  /** "weekly" | "manual" | "pre-restore" */
+  /** "weekly" | "manual" | "pre-restore" | "uploaded" */
   kind: string;
   counts: Record<string, number>;
 }
@@ -73,21 +74,20 @@ export function backupDir(): string {
   return dir;
 }
 
-function readTable(table: string): Record<string, unknown>[] {
-  try {
-    return getDb().prepare(`SELECT * FROM ${table}`).all() as Record<string, unknown>[];
-  } catch {
-    // A table from a newer or older build than this one — skip it rather than
-    // losing the whole snapshot over it.
-    return [];
-  }
-}
-
 export function buildSnapshot(kind: string): { manifest: SnapshotManifest; body: string } {
   const data: Record<string, unknown> = {};
   const counts: Record<string, number> = {};
   for (const table of TABLES) {
-    const rows = readTable(table);
+    let rows: unknown[];
+    try {
+      rows = getDb().prepare(`SELECT * FROM ${table}`).all();
+    } catch (err) {
+      // Opening the database makes every one of these tables, so this is
+      // damage. A backup must fail over it, not save an empty table. The copy
+      // made before a restore leaves it out: the restore is what mends it.
+      if (kind !== "pre-restore") throw err;
+      continue;
+    }
     data[table] = rows;
     counts[table] = rows.length;
   }
@@ -119,8 +119,51 @@ function fileNameFor(kind: string, at: Date, tz: string): string {
  * alone, for a caller that prunes once its own work has succeeded.
  */
 export function writeSnapshot(kind: string, opts: { prune?: boolean } = {}): SnapshotFile {
+  return saveSnapshot(buildSnapshot(kind), opts);
+}
+
+/** A file that was given to us is not a backup. */
+export class SnapshotError extends Error {}
+/** Unzipped, a year of daily use is a few megabytes; more than this isn't ours. */
+const MAX_UPLOAD_BYTES = 256 * 1024 * 1024;
+
+/**
+ * Take a downloaded backup back in, zipped or not, so it can be restored like
+ * the ones made here: after losing the server, that copy is all there is.
+ */
+export function addSnapshot(file: Buffer): SnapshotFile {
+  let parsed: { app?: unknown; version?: unknown; createdAt?: unknown; data?: unknown };
+  try {
+    const zipped = file[0] === 0x1f && file[1] === 0x8b;
+    parsed = JSON.parse((zipped ? zlib.gunzipSync(file, { maxOutputLength: MAX_UPLOAD_BYTES }) : file).toString("utf8")) ?? {};
+  } catch {
+    throw new SnapshotError("That file is damaged, or not a DoneX backup.");
+  }
+  const { data } = parsed;
+  if (parsed.app !== "DoneX" || parsed.version !== 2 || !data || typeof data !== "object") {
+    throw new SnapshotError(
+      parsed.version === 1
+        ? "That is an export, not a backup. Use Import under Data."
+        : "That file is not a DoneX backup.",
+    );
+  }
+  const rows = Object.entries(data).filter((e): e is [string, unknown[]] => Array.isArray(e[1]));
+  const manifest: SnapshotManifest = {
+    app: "DoneX",
+    version: 2,
+    createdAt: Number.isNaN(Date.parse(String(parsed.createdAt))) ? nowIso() : String(parsed.createdAt),
+    kind: "uploaded",
+    counts: Object.fromEntries(rows.map(([table, list]) => [table, list.length])),
+  };
+  return saveSnapshot({ manifest, body: JSON.stringify({ ...manifest, data: Object.fromEntries(rows) }) });
+}
+
+function saveSnapshot(
+  { manifest, body }: { manifest: SnapshotManifest; body: string },
+  opts: { prune?: boolean } = {},
+): SnapshotFile {
   const tz = settingsRepo.getApp().tz;
-  const { manifest, body } = buildSnapshot(kind);
+  const { kind } = manifest;
   const gz = zlib.gzipSync(Buffer.from(body, "utf8"));
 
   let name = "";
@@ -132,21 +175,25 @@ export function writeSnapshot(kind: string, opts: { prune?: boolean } = {}): Sna
       fs.writeFileSync(full, gz, { flag: "wx" });
       break;
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code !== "EEXIST" || attempt >= 4) throw err;
+      if ((err as NodeJS.ErrnoException).code === "EEXIST" && attempt < 4) continue;
+      // A full disk can leave half a file, which would only be in the way.
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") fs.rmSync(full, { force: true });
+      throw err;
     }
   }
 
   // Verify: unzip, parse, and check the row counts survived the round trip.
-  const roundTrip = JSON.parse(zlib.gunzipSync(fs.readFileSync(full)).toString("utf8")) as {
-    counts?: Record<string, number>;
-    data?: Record<string, unknown[]>;
-  };
-  for (const [table, count] of Object.entries(manifest.counts)) {
-    const got = roundTrip.data?.[table]?.length ?? -1;
-    if (got !== count) {
-      fs.unlinkSync(full);
-      throw new Error(`Snapshot failed its own check on ${table} (${got} of ${count} rows)`);
+  try {
+    const roundTrip = JSON.parse(zlib.gunzipSync(fs.readFileSync(full)).toString("utf8")) as {
+      data?: Record<string, unknown[]>;
+    };
+    for (const [table, count] of Object.entries(manifest.counts)) {
+      const got = roundTrip.data?.[table]?.length ?? -1;
+      if (got !== count) throw new Error(`Snapshot failed its own check on ${table} (${got} of ${count} rows)`);
     }
+  } catch (err) {
+    fs.rmSync(full, { force: true });
+    throw err;
   }
 
   const bytes = fs.statSync(full).size;
@@ -161,6 +208,18 @@ export function writeSnapshot(kind: string, opts: { prune?: boolean } = {}): Sna
   };
 }
 
+/**
+ * What a snapshot says about itself. Unzipping all of it is what finds a
+ * damaged file, but only the front is parsed: with a year of data in each of
+ * a dozen files, parsing everything held up the whole app for seconds.
+ */
+function readManifest(full: string): Partial<SnapshotManifest> {
+  const json = zlib.gunzipSync(fs.readFileSync(full));
+  const front = json.subarray(0, 8192).toString("utf8");
+  const end = front.indexOf(',"data":');
+  return JSON.parse(end > 0 ? `${front.slice(0, end)}}` : json.toString("utf8"));
+}
+
 /** Newest first. Unreadable files are listed rather than hidden. */
 export function listSnapshots(): SnapshotFile[] {
   const dir = backupDir();
@@ -170,8 +229,7 @@ export function listSnapshots(): SnapshotFile[] {
     const full = path.join(dir, name);
     try {
       const stat = fs.statSync(full);
-      const parsed = JSON.parse(zlib.gunzipSync(fs.readFileSync(full)).toString("utf8")) as
-        SnapshotManifest;
+      const parsed = readManifest(full);
       out.push({
         name,
         createdAt: parsed.createdAt ?? stat.mtime.toISOString(),
@@ -202,6 +260,10 @@ export function pruneSnapshots(opts: { protect?: string[] } = {}): number {
   for (const snap of listSnapshots()) {
     byKind.set(snap.kind, [...(byKind.get(snap.kind) ?? []), snap]);
   }
+  // An added file keeps the date it was made, so go by when it was put here:
+  // the one just added is the one about to be restored.
+  const addedAt = (s: SnapshotFile) => fs.statSync(path.join(backupDir(), s.name)).mtimeMs;
+  byKind.get("uploaded")?.sort((a, b) => addedAt(b) - addedAt(a));
   let removed = 0;
   for (const [kind, snaps] of byKind) {
     const keep = KEEP_PER_KIND[kind] ?? 3;
@@ -277,6 +339,10 @@ export function restoreSnapshot(name: string, includeSettings: boolean): Restore
   const db = getDb();
   const tables = includeSettings ? [...TABLES] : [...DATA_TABLES];
   const restored: Record<string, number> = {};
+  // All-day dates are midnight in the time zone the snapshot was taken in.
+  const { tz } = settingsRepo.getApp();
+  const theirApp = parsed.data.settings?.find((row) => row.key === "app")?.value;
+  const theirTz = theirApp ? (JSON.parse(String(theirApp)) as Partial<AppSettings>).tz : undefined;
 
   const run = db.transaction(() => {
     for (const table of tables) {
@@ -293,7 +359,9 @@ export function restoreSnapshot(name: string, includeSettings: boolean): Restore
         // Only this build's real columns, quoted: names from a file never
         // reach SQL unchecked, and a newer snapshot's extra columns are dropped.
         const allowed = tableColumns(table);
-        db.prepare(`DELETE FROM ${table}`).run();
+        // What the AI has cost since then was still spent, so that record is
+        // added to rather than put back.
+        if (table !== "ai_usage") db.prepare(`DELETE FROM ${table}`).run();
         for (const row of rows) {
           const cols = Object.keys(row).filter((c) => allowed.has(c));
           if (cols.length === 0) continue;
@@ -318,9 +386,8 @@ export function restoreSnapshot(name: string, includeSettings: boolean): Restore
         throw new Error(`Could not restore ${table}: ${(err as Error).message}`);
       }
     }
-    // An older snapshot can carry subtasks filed on a different list from
-    // their parent; put each back on its parent's.
-    alignSubtaskSpaces(db);
+    mendTasks(db);
+    if (!includeSettings && theirTz && theirTz !== tz) tasksRepo.rezone(theirTz, tz);
     dropStoredKeys(db);
   });
   try {

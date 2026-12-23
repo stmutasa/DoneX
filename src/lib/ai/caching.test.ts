@@ -10,7 +10,7 @@ const base = {
   todayKey: "2026-10-24",
   weekday: "Saturday",
   tz: "America/New_York",
-  openTasksDigest: "OVERDUE (1)\n- renew the permit",
+  openTasks: "OVERDUE (1)\n- renew the permit",
   projectNames: ["House"],
   tags: ["errands"],
   sentDigest: "(none)",
@@ -33,6 +33,8 @@ describe("triagePrompt ordering", () => {
       expect(shared).not.toContain("2026-10-24T14:00:00Z");
       expect(shared).not.toContain("SOURCE:");
     }
+    expect(a.item).toContain("RECEIVED: Saturday 2026-10-24 10:00"); // where the user is
+    expect(b.item).toContain("RECEIVED: Saturday 2026-10-24 10:03");
     expect(a.item).toContain("grab milk");
     expect(a.item).toContain("SOURCE: sms from Ana");
   });

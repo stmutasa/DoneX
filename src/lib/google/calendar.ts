@@ -1,15 +1,13 @@
 /**
  * Google Calendar (REST v3):
  *  - getTodayEvents(): today's events in the user's tz, [] when not connected
- *  - createEventOnCalendar(): timed event on the primary calendar
  */
 import "server-only";
-import { googleApiError, googleFetch, isGoogleConnected, GOOGLE_NOT_CONNECTED } from "@/lib/google/oauth";
+import { googleApiError, googleFetch, isGoogleConnected } from "@/lib/google/oauth";
 import { settingsRepo } from "@/lib/db/repos";
+import { eventsOnDate } from "@/lib/calendarDays";
 import { addDaysToDateKey, isoFromLocal, localDateKey } from "@/lib/utils";
 import type { CalendarEvent } from "@/lib/types";
-
-const EVENTS_URL = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 
 /** Events endpoint for any calendar the connected account can see — "primary"
  *  for the owner's own, or an address for a calendar shared with them. */
@@ -41,15 +39,18 @@ export interface GoogleEvent {
   status?: string;
   start?: GoogleEventTime;
   end?: GoogleEventTime;
+  /** `self` is the person whose calendar this copy is on */
+  attendees?: { self?: boolean; responseStatus?: string }[];
 }
 
-export async function getTodayEvents(): Promise<CalendarEvent[]> {
-  const tz = settingsRepo.getApp().tz;
+/** Today's events, at home or where the clock says `tz`. */
+export async function getTodayEvents(tz = settingsRepo.getApp().tz): Promise<CalendarEvent[]> {
   const todayKey = localDateKey(new Date(), tz);
-  return listEventsRange(
+  const events = await listEventsRange(
     isoFromLocal(todayKey, "00:00", tz),
     isoFromLocal(addDaysToDateKey(todayKey, 1), "00:00", tz),
   );
+  return eventsOnDate(events, todayKey);
 }
 
 /** Google answers a page at a time; a month of a busy calendar runs past one. */
@@ -67,6 +68,7 @@ function utcInstant(dateTime: string): string | null {
  *  as the bare dates Google gives (end exclusive). null for what can't show. */
 export function toCalendarEvent(item: GoogleEvent): CalendarEvent | null {
   if (item.status === "cancelled") return null;
+  if (item.attendees?.some((a) => a.self && a.responseStatus === "declined")) return null;
   const base = {
     title: item.summary || "(untitled)",
     location: item.location || null,
@@ -132,23 +134,4 @@ export async function listEventsRange(
   }
   if (pageToken) console.warn(`[calendar] ${calendarId}: stopped after ${MAX_PAGES} pages`);
   return events;
-}
-
-export async function createEventOnCalendar(input: {
-  title: string;
-  start: string; // ISO
-  end: string; // ISO
-}): Promise<void> {
-  if (!isGoogleConnected()) throw new Error(GOOGLE_NOT_CONNECTED);
-
-  const res = await googleFetch(EVENTS_URL, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({
-      summary: input.title,
-      start: { dateTime: input.start },
-      end: { dateTime: input.end },
-    }),
-  });
-  if (!res.ok) throw await googleApiError(res, "Creating the calendar event");
 }

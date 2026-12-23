@@ -3,6 +3,7 @@ import crypto from "crypto";
 import { cookies, headers } from "next/headers";
 import { NextResponse } from "next/server";
 import { pushRepo, sessionsRepo, settingsRepo } from "@/lib/db/repos";
+import type { Me, SessionRole } from "@/lib/types";
 
 export const SESSION_COOKIE = "donex_session";
 
@@ -146,6 +147,14 @@ function signDevice(payload: string): string {
 /** A device in use gets its mark re-dated once it is this old. */
 const DEVICE_RENEW_MS = 30 * DAY_MS;
 
+/** Whether a secret someone sent is the expected one, without the time it
+ *  takes giving away how much of it was right. */
+export function tokenMatches(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && crypto.timingSafeEqual(a, b);
+}
+
 /** A cookie value for one of the owner's devices:
  *  `id.owner.issuedAt.signature`, with issuedAt in seconds. */
 export function mintOwnerDeviceCookie(
@@ -164,9 +173,7 @@ function readOwnerDevice(value: string | undefined): { id: string; issuedAt: num
   const [id, role, issued] = parts;
   if (!id || role !== "owner" || !sig || parts.length > 3) return null;
   if (issued !== undefined && !/^\d+$/.test(issued)) return null;
-  const expected = Buffer.from(signDevice(parts.join(".")));
-  const given = Buffer.from(sig);
-  if (expected.length !== given.length || !crypto.timingSafeEqual(expected, given)) return null;
+  if (!tokenMatches(sig, signDevice(parts.join(".")))) return null;
   return { id, issuedAt: issued === undefined ? 0 : Number(issued) * 1000 };
 }
 
@@ -244,8 +251,8 @@ export async function createSession(role: "owner" | "partner" = "owner"): Promis
   const jar = await cookies();
   jar.set(SESSION_COOKIE, token, cookieOptions());
   // Only the owner's sign-in makes a known device. The partner's leaves an
-  // existing mark alone: on a shared device her guesses at the owner's PIN
-  // are held to that device's own streak, which her PIN never clears.
+  // existing mark alone: on a shared device guesses at the owner's PIN are
+  // held to that device's own streak, which the partner's PIN never clears.
   if (role === "owner") await rememberOwnerDevice();
 }
 
@@ -289,6 +296,23 @@ export async function sessionRole(): Promise<"owner" | "partner" | null> {
   const jar = await cookies();
   const token = jar.get(SESSION_COOKIE)?.value;
   return token ? sessionsRepo.roleOf(token) : null;
+}
+
+/** What the app needs to know about whoever is signed in. Sent with every page
+ *  (src/app/(app)/layout.tsx), and by /api/auth/me to keep it current. */
+export function describeSession(role: SessionRole): Me {
+  const { features, joint, tz } = settingsRepo.getApp();
+  return {
+    role,
+    ownerName: joint.ownerName || "Me",
+    partnerName: joint.partnerName || "Partner",
+    ownerColor: joint.ownerColor || "blue",
+    partnerColor: joint.partnerColor || "pink",
+    tz,
+    features,
+    theirAlerts: pushRepo.state(role === "owner" ? "partner" : "owner"),
+    pinCollision: role === "owner" && pinsCollide(),
+  };
 }
 
 export type AuthState = "setup" | "login" | "ok";

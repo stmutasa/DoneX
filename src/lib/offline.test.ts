@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
+  DATA_CACHE,
   applyOps,
   classifyRequest,
+  keptAnswer,
   rewriteIds,
   synthesizeTask,
   type OutboxOp,
@@ -58,7 +60,7 @@ describe("classifyRequest", () => {
 
   it("refuses everything else", () => {
     expect(classifyRequest("POST", "/api/notes")).toBeNull();
-    expect(classifyRequest("POST", "/api/tasks/reorder")).toBeNull();
+    expect(classifyRequest("POST", "/api/tasks/import")).toBeNull();
     expect(classifyRequest("POST", "/api/inbox")).toBeNull();
     expect(classifyRequest("GET", "/api/tasks")).toBeNull();
     expect(classifyRequest("POST", "/api/chat")).toBeNull();
@@ -84,8 +86,8 @@ describe("synthesizeTask", () => {
     expect(t.dueAt).toBeNull();
   });
 
-  it("leaves projectId off a quick capture, as the server does", () => {
-    expect(synthesizeTask({ quick: "buy milk", projectId: "p1" }, "off_z").projectId).toBeNull();
+  it("files a quick capture into the project it was typed on, as the server does", () => {
+    expect(synthesizeTask({ quick: "buy milk", projectId: "p1" }, "off_z").projectId).toBe("p1");
   });
 
   it("credits whoever queued it", () => {
@@ -271,6 +273,37 @@ function serve(opts: {
 
 const quick = (text: string) => JSON.stringify({ quick: text });
 
+describe("keptAnswer", () => {
+  afterEach(() => vi.unstubAllGlobals());
+  const keep = (date: string | null, body = '{"events":[1]}') =>
+    vi.stubGlobal("caches", {
+      match: async (url: string, opts: { cacheName: string }) =>
+        url === "/api/calendar/today" && opts.cacheName === DATA_CACHE
+          ? new Response(body, { headers: date ? { date } : {} })
+          : undefined,
+    });
+
+  it("gives back what the worker kept today", async () => {
+    keep(new Date().toUTCString());
+    expect(await keptAnswer("/api/calendar/today")).toEqual({ events: [1] });
+    expect(await keptAnswer("/api/trips")).toBeUndefined();
+  });
+
+  it("ignores a copy from another day, an undated one and a broken one", async () => {
+    keep(new Date(Date.now() - 86_400_000).toUTCString());
+    expect(await keptAnswer("/api/calendar/today")).toBeUndefined();
+    keep(null);
+    expect(await keptAnswer("/api/calendar/today")).toBeUndefined();
+    keep(new Date().toUTCString(), "<html>");
+    expect(await keptAnswer("/api/calendar/today")).toBeUndefined();
+  });
+
+  it("has nothing where there is no cache storage", async () => {
+    vi.stubGlobal("caches", undefined);
+    expect(await keptAnswer("/api/calendar/today")).toBeUndefined();
+  });
+});
+
 describe("outbox across sessions and tabs", () => {
   let store: MemoryStorage;
 
@@ -447,8 +480,8 @@ describe("outbox across sessions and tabs", () => {
     const writes = serve({ role: "owner" });
     expect(await tab.syncOutbox()).toEqual({ synced: 3, dropped: 0, remaining: 0 });
     expect(writes.slice(1).map((w) => [w.url, JSON.parse(w.body ?? "{}")])).toEqual([
-      ["/api/tasks/srv_1/complete", { done: true }],
-      ["/api/tasks/t5/complete", { done: true, expectedDueAt: due }],
+      ["/api/tasks/srv_1/complete", { done: true, at: expect.any(String) }],
+      ["/api/tasks/t5/complete", { done: true, expectedDueAt: due, at: expect.any(String) }],
     ]);
   });
 

@@ -1,12 +1,13 @@
 "use client";
 
 import { useState } from "react";
-import type { ReactNode } from "react";
+import type { ComponentProps, ReactNode } from "react";
 import type { KeyedMutator } from "swr";
 import { settingsApi, type SettingsPatch } from "@/lib/api";
 import type { MaskedSettings, SecretMark } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { IconButton } from "@/components/ui/Button";
+import { Input } from "@/components/ui/Field";
 import { IconCheck, IconCopy } from "@/components/ui/icons";
 import { useToast } from "@/components/ui/Toast";
 
@@ -66,6 +67,42 @@ export function useSettingsPatch(mutate: KeyedMutator<MaskedSettings>) {
       return false;
     }
   };
+}
+
+/**
+ * A text setting that saves when you leave it. What is typed is kept only
+ * until it is saved; the rest of the time the saved value shows, so a change
+ * made on another device appears here and is never written over.
+ */
+export function SavedInput({
+  value,
+  onSave,
+  onType,
+  ...input
+}: Omit<ComponentProps<typeof Input>, "value" | "onChange" | "onBlur"> & {
+  value: string;
+  onSave: (next: string) => Promise<boolean>;
+  /** Hears each change as it is typed. */
+  onType?: (text: string) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  const save = async () => {
+    const next = draft?.trim();
+    // Not saved: what was typed stays, to be tried again.
+    if (next === undefined || (next !== value && !(await onSave(next)))) return;
+    setDraft((now) => (now === draft ? null : now));
+  };
+  return (
+    <Input
+      {...input}
+      value={draft ?? value}
+      onChange={(e) => {
+        setDraft(e.target.value);
+        onType?.(e.target.value);
+      }}
+      onBlur={() => void save()}
+    />
+  );
 }
 
 export function CopyField({

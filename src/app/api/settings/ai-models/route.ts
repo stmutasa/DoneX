@@ -9,13 +9,17 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
-import { refreshFallbackModel, testProvider } from "@/lib/ai";
+import { autoPickModelIfNeeded, refreshFallbackModel, testProvider } from "@/lib/ai";
 import { settingsRepo } from "@/lib/db/repos";
 import { backupCollides, resolveAiPatch } from "@/lib/aiModels";
 
 export const dynamic = "force-dynamic";
 
 const bodySchema = z.object({
+  /** the main provider the choices were made next to */
+  expectedProvider: z.enum(["openai", "anthropic", "gemini", "custom"]).optional(),
+  /** the one to use, which `model` belongs to */
+  provider: z.enum(["openai", "anthropic", "gemini", "custom"]).optional(),
   model: z.string().max(200).optional(),
   fallbackProvider: z.enum(["", "openai", "anthropic", "gemini", "custom"]).optional(),
   /** "" follows the backup provider's newest; anything else pins that model */
@@ -48,10 +52,20 @@ export async function POST(req: NextRequest) {
   if (!parsed.success) {
     return NextResponse.json({ error: "Invalid model selection" }, { status: 400 });
   }
-  const { model, fallbackProvider, fallbackModelPinned, test = true } = parsed.data;
+  const { expectedProvider, provider, model, fallbackProvider, fallbackModelPinned, test = true } =
+    parsed.data;
 
   const before = settingsRepo.getApp().ai;
+  // Switched on another device since: a screen still showing the old provider
+  // must not switch it back.
+  if (expectedProvider && expectedProvider !== before.provider) {
+    return NextResponse.json(
+      { error: "The provider was changed in the meantime. Check your choices, then save again." },
+      { status: 409 },
+    );
+  }
   const wanted = {
+    ...(provider !== undefined ? { provider } : {}),
     ...(model !== undefined ? { model: model.trim() } : {}),
     ...(fallbackProvider !== undefined ? { fallbackProvider } : {}),
     ...(fallbackModelPinned !== undefined
@@ -62,13 +76,10 @@ export async function POST(req: NextRequest) {
 
   settingsRepo.updateApp({ ai: resolveAiPatch(before, wanted) });
 
-  // Resolve the standby's newest model now, so what we report is what a real
-  // failover would reach for.
-  try {
-    await refreshFallbackModel();
-  } catch {
-    // best effort — the save itself has already happened
-  }
+  // Settle on real models now: Auto becomes the newest, and the standby's
+  // newest is looked up, so what we report is what calls will use. Neither
+  // throws; the save itself has already happened.
+  await Promise.all([autoPickModelIfNeeded(), refreshFallbackModel()]);
 
   const ai = settingsRepo.getApp().ai;
   const result: SaveModelsResult = {
@@ -92,7 +103,7 @@ export async function POST(req: NextRequest) {
       // Probe the model failover will really use, pinned or resolved — not
       // whatever that provider happens to call newest today.
       ai.fallbackProvider
-        ? testProvider(ai.fallbackProvider, ai.fallbackModel)
+        ? testProvider(ai.fallbackProvider, ai.fallbackModel || undefined)
         : Promise.resolve(null),
     ]);
     result.primary = primary;

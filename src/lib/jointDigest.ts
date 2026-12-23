@@ -136,12 +136,19 @@ export function splitForDigest(
  * own clock is UTC.
  */
 export function digestLines(tasks: Task[], tz: string, now: Date = new Date()): string[] {
-  return tasks.slice(0, 20).map((t) => {
+  const lines = tasks.map((t) => {
     const overdue = isOverdueIn(t.dueAt, t.allDay, tz, now);
     const when = t.dueAt ? dueLabelIn(t.dueAt, t.allDay, tz, now) : "";
     const marks = [overdue ? "OVERDUE" : "", when].filter(Boolean).join(" · ");
     return marks ? `- ${t.title} (${marks})` : `- ${t.title}`;
   });
+  return cappedLines(lines, 20);
+}
+
+/** The first `max` lines, then how many are left out: the model is asked to count them. */
+export function cappedLines(lines: string[], max: number): string[] {
+  if (lines.length <= max) return lines;
+  return [...lines.slice(0, max), `- …and ${lines.length - max} more`];
 }
 
 /** A usable digest without a model: counts, then the nearest few titles. */

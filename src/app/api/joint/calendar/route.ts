@@ -29,8 +29,10 @@ export async function GET(req: NextRequest) {
   const todayKey = localDateKey(new Date(), tz);
   const requested = req.nextUrl.searchParams.get("from") ?? "";
   const startKey = /^\d{4}-\d{2}-\d{2}$/.test(requested) ? requested : todayKey;
-  const fromIso = isoFromLocal(startKey, "00:00", tz);
-  const toIso = isoFromLocal(addDaysToDateKey(startKey, days), "00:00", tz);
+  // A day extra on each side: the page sorts these into the viewer's own days,
+  // which start and end elsewhere when they are travelling.
+  const fromIso = isoFromLocal(addDaysToDateKey(startKey, -1), "00:00", tz);
+  const toIso = isoFromLocal(addDaysToDateKey(startKey, days + 1), "00:00", tz);
 
   const events: JointCalendarEntry[] = [];
   const warnings: string[] = [];
@@ -55,8 +57,7 @@ export async function GET(req: NextRequest) {
   // Dated joint tasks ride along so "pick up the cake sat 2pm" shows here too.
   const tasks = tasksRepo
     .list({ space: "joint" })
-    .filter((t) => t.dueAt !== null && t.dueAt >= fromIso && t.dueAt < toIso)
-    .slice(0, 50);
+    .filter((t) => t.dueAt !== null && t.dueAt >= fromIso && t.dueAt < toIso);
 
   // `fromKey` lets the client tell this window's answer from a previous one.
   return NextResponse.json({ events, tasks, warnings, days, from: fromIso, to: toIso, fromKey: startKey });

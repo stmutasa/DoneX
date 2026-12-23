@@ -1,7 +1,7 @@
 import fs from "fs";
 import os from "os";
 import path from "path";
-import { afterAll, describe, expect, it } from "vitest";
+import { afterAll, describe, expect, it, vi } from "vitest";
 
 // A throwaway data directory per run, so the real one is never touched.
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "donex-lists-"));
@@ -9,13 +9,15 @@ process.env.DATA_DIR = DIR;
 
 const { inboxRepo, notesRepo, projectsRepo } = await import("@/lib/db/repos");
 
+vi.useFakeTimers({ toFake: ["Date"] });
 afterAll(() => {
+  vi.useRealTimers();
   fs.rmSync(DIR, { recursive: true, force: true });
 });
 
 const at = (minutesAgo: number) => new Date(Date.UTC(2026, 9, 26, 12, 0) - minutesAgo * 60_000).toISOString();
 
-describe("inboxRepo.list({ status: 'all' })", () => {
+describe("the inbox and its history", () => {
   it("keeps every waiting item, however much newer history there is", () => {
     const waiting = inboxRepo.create({ source: "sms", content: "call the plumber", receivedAt: at(60 * 24 * 4) })!;
     for (let i = 0; i < 120; i++) {
@@ -23,14 +25,24 @@ describe("inboxRepo.list({ status: 'all' })", () => {
       inboxRepo.resolve(item.id, "dismissed");
     }
 
-    const all = inboxRepo.list({ status: "all" });
+    const all = inboxRepo.list({ history: true });
+    expect(inboxRepo.list().map((i) => i.id)).toEqual([waiting.id]);
     expect(all.filter((i) => i.status === "new").map((i) => i.id)).toEqual([waiting.id]);
     expect(inboxRepo.newCount()).toBe(1);
     // History stays bounded.
     expect(all.filter((i) => i.status !== "new")).toHaveLength(100);
-    // Newest first, with the old waiting item last.
-    expect(all[0].content).toBe("newsletter 0");
-    expect(all[all.length - 1].id).toBe(waiting.id);
+  });
+
+  it("lists what left the inbox by when it left, so an old item cleared today is on top", () => {
+    const old = inboxRepo.create({ source: "sms", content: "return the ladder", receivedAt: at(60 * 24 * 8) })!;
+    for (let i = 0; i < 120; i++) {
+      const item = inboxRepo.create({ source: "gmail", content: `receipt ${i}`, receivedAt: at(i) })!;
+      inboxRepo.resolve(item.id, "dismissed");
+    }
+    vi.setSystemTime(Date.now() + 60_000);
+    inboxRepo.resolve(old.id, "dismissed");
+    const [first] = inboxRepo.list({ history: true }).filter((i) => i.status !== "new");
+    expect(first.id).toBe(old.id);
   });
 });
 

@@ -40,10 +40,7 @@ const baseAi = (over: Partial<AISettings> = {}): AISettings => ({
   openaiModel: "gpt-5-mini",
   anthropicModel: "",
   geminiModel: "",
-  openaiKey: "",
-  anthropicKey: "",
   customBaseUrl: "",
-  customKey: "",
   customModel: "",
   fallbackProvider: "",
   fallbackModel: "",
@@ -256,15 +253,24 @@ describe("complete() with models that think before they answer", () => {
     json: { error: { message: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." } },
   };
 
-  const gpt5mini: ProviderConfig = { ...openai, model: "gpt-5-mini" };
+  // A model id of its own per test: what one refuses is remembered for good.
+  const reasoning = (model: string): ProviderConfig => ({ ...openai, model });
 
   it("gives an OpenAI reasoning model room to think, and low effort where its default is higher", async () => {
     replies.push(demandsNewField, answer("{}"));
-    expect(await ask(gpt5mini)).toBe("{}");
+    expect(await ask(reasoning("gpt-5"))).toBe("{}");
     expect(sent[0].body).toMatchObject({ max_tokens: 400 });
     expect(sent[0].body).not.toHaveProperty("reasoning_effort");
     expect(sent[1].body).toMatchObject({ max_completion_tokens: 400 + 4096, reasoning_effort: "low" });
     expect(sent[1].body).not.toHaveProperty("max_tokens");
+  });
+
+  it("asks a reasoning model the right way first time once it has been told", async () => {
+    replies.push(demandsNewField, answer("{}"), answer("{}"));
+    await ask(reasoning("o3"));
+    await ask(reasoning("o3"));
+    expect(sent).toHaveLength(3);
+    expect(sent[2].body).toMatchObject({ max_completion_tokens: 400 + 4096, reasoning_effort: "low" });
   });
 
   it("never raises a later GPT-5 release above its default of none", async () => {
@@ -283,7 +289,7 @@ describe("complete() with models that think before they answer", () => {
       { status: 400, json: { error: { message: "Unsupported value: 'reasoning_effort' does not support 'low' with this model." } } },
       answer("{}"),
     );
-    expect(await ask(gpt5mini)).toBe("{}");
+    expect(await ask(reasoning("gpt-5-nano"))).toBe("{}");
     expect(sent[2].body).toMatchObject({ max_completion_tokens: 400 + 4096 });
     expect(sent[2].body).not.toHaveProperty("reasoning_effort");
   });
@@ -350,9 +356,11 @@ describe("complete() with models that think before they answer", () => {
     await expect(ask(custom)).rejects.toThrow(OUT_OF_TOKENS);
   });
 
-  it("still returns a partial answer cut off at the cap, for salvage", async () => {
+  it("still returns a partial answer cut off at the cap, if there is something in it to read", async () => {
     replies.push(answer('{"tasks":[{"title":"A"},', "length"));
     expect(await ask(custom)).toBe('{"tasks":[{"title":"A"},');
+    replies.push(answer('{"greeting":"Hi","narrative":"Today you', "length"));
+    await expect(ask(custom)).rejects.toThrow(OUT_OF_TOKENS);
   });
 
   it("does not loop on a provider that keeps refusing", async () => {
@@ -415,9 +423,11 @@ describe("Anthropic complete() with models that think by default", () => {
     await expect(ask("claude-test-opus")).rejects.toThrow(OUT_OF_TOKENS);
   });
 
-  it("still returns a partial answer cut off at the cap, for salvage", async () => {
-    replies.push(reply([{ type: "thinking", thinking: "" }, { type: "text", text: '{"tasks":[' }], "max_tokens"));
-    expect(await ask("claude-test-haiku")).toBe('{"tasks":[');
+  it("still returns a partial answer cut off at the cap, if there is something in it to read", async () => {
+    replies.push(reply([{ type: "thinking", thinking: "" }, { type: "text", text: '{"tasks":[{"title":"A"},' }], "max_tokens"));
+    expect(await ask("claude-test-haiku")).toBe('{"tasks":[{"title":"A"},');
+    replies.push(reply([{ type: "text", text: '{"greeting":"Hi","narrative":"Today you' }], "max_tokens"));
+    await expect(ask("claude-test-haiku")).rejects.toThrow(OUT_OF_TOKENS);
   });
 
   it("does not retry other failures", async () => {

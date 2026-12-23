@@ -1,16 +1,16 @@
 "use client";
 
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useState } from "react";
 import useSWR, { useSWRConfig } from "swr";
-import { AnimatePresence, motion } from "framer-motion";
 import { ApiError, fetcher, inboxApi, keys, matchKey, type InboxResolvePayload } from "@/lib/api";
 import type { InboxItem, TaskDraft } from "@/lib/types";
 import { relativeTime } from "@/lib/format";
 import { Page } from "@/components/shell/Page";
 import { Button } from "@/components/ui/Button";
-import { EmptyState, PageHeader, SkeletonRows } from "@/components/ui/Misc";
+import { EmptyState, LoadFailed, PageHeader, SkeletonRows } from "@/components/ui/Misc";
+import { Presence } from "@/components/ui/Presence";
 import { useToast } from "@/components/ui/Toast";
-import { IconChevronDown, IconPlus, IconRefresh, IconSparkles } from "@/components/ui/icons";
+import { IconChevronDown, IconPlus, IconSparkles } from "@/components/ui/icons";
 import { InboxCard } from "@/components/inbox/InboxCard";
 import { ReasonSheet, type ReasonMode } from "@/components/inbox/ReasonSheet";
 import { TaskEditor } from "@/components/tasks/TaskEditor";
@@ -19,15 +19,9 @@ export default function InboxPage() {
   const toast = useToast();
   const { mutate: globalMutate } = useSWRConfig();
 
-  const { data, error, isLoading, mutate } = useSWR<{ items: InboxItem[]; newCount: number }>(
-    keys.inbox("all"),
-    fetcher,
-  );
+  const { data, error, isLoading, mutate } = useSWR<{ items: InboxItem[] }>(keys.inbox(), fetcher);
 
   const [capture, setCapture] = useState("");
-  const [capturing, setCapturing] = useState(false);
-  // Enter can fire again before the re-render that marks us capturing.
-  const capturingRef = useRef(false);
   const [triaging, setTriaging] = useState(false);
   const [suggestingId, setSuggestingId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
@@ -40,25 +34,23 @@ export default function InboxPage() {
   const fresh = useMemo(() => items.filter((i) => i.status === "new"), [items]);
   const history = useMemo(() => items.filter((i) => i.status !== "new"), [items]);
 
+  /** Resolves once the inbox itself is up to date. */
   const refreshAll = async () => {
+    void globalMutate(matchKey("/api/tasks", "/api/notes", "/api/stats"));
     await mutate();
-    void globalMutate(matchKey("/api/inbox", "/api/tasks", "/api/notes", "/api/stats"));
   };
 
   const submitCapture = async () => {
     const content = capture.trim();
-    if (!content || capturingRef.current) return;
-    capturingRef.current = true;
-    setCapturing(true);
+    if (!content) return;
+    // Cleared at once, so the next thought can be typed while this one saves.
+    setCapture("");
     try {
       await inboxApi.capture(content);
-      setCapture("");
       await refreshAll();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not capture that");
-    } finally {
-      capturingRef.current = false;
-      setCapturing(false);
+      setCapture((typed) => (typed ? `${content} · ${typed}` : content));
+      toast.error(`Could not capture “${content}”: ${err instanceof Error ? err.message : "try again"}`);
     }
   };
 
@@ -90,9 +82,8 @@ export default function InboxPage() {
   const suggest = async (item: InboxItem) => {
     setSuggestingId(item.id);
     try {
-      const { items: results } = await inboxApi.triage(item.id);
+      const [result] = (await inboxApi.triage(item.id)).items ?? [];
       await refreshAll();
-      const result = results[0];
       if (result?.suggestion?.updatedTaskTitle) {
         toast.success(result.suggestion.reason || `Updated “${result.suggestion.updatedTaskTitle}”`);
       } else if (result && result.status === "dismissed") {
@@ -199,7 +190,6 @@ export default function InboxPage() {
         />
         <Button
           variant="primary"
-          loading={capturing}
           disabled={!capture.trim()}
           onClick={submitCapture}
           aria-label="Capture"
@@ -211,33 +201,25 @@ export default function InboxPage() {
       {isLoading ? (
         <SkeletonRows rows={3} />
       ) : error && !data ? (
-        <EmptyState
-          emoji="📡"
-          title="Could not load your inbox"
-          message="Check your connection and try again."
-          action={
-            <Button icon={<IconRefresh className="h-4 w-4" />} onClick={() => void mutate()}>
-              Try again
-            </Button>
-          }
-        />
+        <LoadFailed what="your inbox" onRetry={() => void mutate()} />
       ) : fresh.length === 0 ? (
         <EmptyState emoji="🍃" title="Inbox zero. Breathe." message="Nothing waiting on you here." />
       ) : (
-        <div className="space-y-3">
-          <AnimatePresence initial={false}>
+        <div className="-mt-3 flow-root">
+          <Presence>
             {fresh.map((item) => (
-              <InboxCard
-                key={item.id}
-                item={item}
-                suggesting={suggestingId === item.id}
-                onResolve={(payload) => resolve(item, payload)}
-                onEdit={setEditingItem}
-                onSuggest={suggest}
-                onDismissBecause={(target) => setReasonTarget({ item: target, mode: "dismiss" })}
-              />
+              <div key={item.id} className="leaves-row mt-3">
+                <InboxCard
+                  item={item}
+                  suggesting={suggestingId === item.id}
+                  onResolve={(payload) => resolve(item, payload)}
+                  onEdit={setEditingItem}
+                  onSuggest={suggest}
+                  onDismissBecause={(target) => setReasonTarget({ item: target, mode: "dismiss" })}
+                />
+              </div>
             ))}
-          </AnimatePresence>
+          </Presence>
         </div>
       )}
 
@@ -255,56 +237,52 @@ export default function InboxPage() {
             />
           </button>
 
-          <AnimatePresence initial={false}>
+          <Presence>
             {historyOpen ? (
-              <motion.ul
-                initial={{ height: 0, opacity: 0 }}
-                animate={{ height: "auto", opacity: 1 }}
-                exit={{ height: 0, opacity: 0 }}
-                transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-                className="overflow-hidden"
-              >
-                {history.map((item) => (
-                  <li
-                    key={item.id}
-                    className="mt-2 flex items-start gap-2.5 rounded-2xl border border-stroke bg-elev/60 px-3.5 py-3"
-                  >
-                    <span className="mt-0.5 text-[13px]">
-                      {item.status === "resolved" ? "✅" : "🗑️"}
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="line-clamp-2 block text-[13.5px] text-muted">
-                        {item.content}
+              <div className="folds">
+                <ul className="min-w-0">
+                  {history.map((item) => (
+                    <li
+                      key={item.id}
+                      className="mt-2 flex items-start gap-2.5 rounded-2xl border border-stroke bg-elev/60 px-3.5 py-3"
+                    >
+                      <span className="mt-0.5 text-[13px]">
+                        {item.status === "resolved" ? "✅" : "🗑️"}
                       </span>
-                      <span className="mt-0.5 block text-[12px] text-faint">
-                        {item.fromLabel} · {relativeTime(item.receivedAt)}
-                        {item.suggestion?.updatedTaskTitle
-                          ? ` · AI: ${item.suggestion.reason || `updated — ${item.suggestion.updatedTaskTitle}`}`
-                          : item.suggestion?.expired
-                            ? " · cleared after a week"
-                          : item.suggestion?.autoDismissed
-                            ? ` · AI: ${
-                                item.suggestion.duplicateOfTitle
-                                  ? `already tracked — ${item.suggestion.duplicateOfTitle}`
-                                  : item.suggestion.reason || "nothing actionable"
-                              }`
-                            : ""}
+                      <span className="min-w-0 flex-1">
+                        <span className="line-clamp-2 block text-[13.5px] text-muted">
+                          {item.content}
+                        </span>
+                        <span className="mt-0.5 block text-[12px] text-faint">
+                          {item.fromLabel} · {relativeTime(item.receivedAt)}
+                          {item.suggestion?.updatedTaskTitle
+                            ? ` · AI: ${item.suggestion.reason || `updated — ${item.suggestion.updatedTaskTitle}`}`
+                            : item.suggestion?.expired
+                              ? " · cleared after a week"
+                            : item.suggestion?.autoDismissed
+                              ? ` · AI: ${
+                                  item.suggestion.duplicateOfTitle
+                                    ? `already tracked — ${item.suggestion.duplicateOfTitle}`
+                                    : item.suggestion.reason || "nothing actionable"
+                                }`
+                              : ""}
+                        </span>
                       </span>
-                    </span>
-                    {item.status === "dismissed" ? (
-                      <button
-                        type="button"
-                        onClick={() => setReasonTarget({ item, mode: "restore" })}
-                        className="shrink-0 self-center rounded-full px-2.5 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft"
-                      >
-                        Restore…
-                      </button>
-                    ) : null}
-                  </li>
-                ))}
-              </motion.ul>
+                      {item.status === "dismissed" ? (
+                        <button
+                          type="button"
+                          onClick={() => setReasonTarget({ item, mode: "restore" })}
+                          className="shrink-0 self-center rounded-full px-2.5 py-1.5 text-[12px] font-medium text-accent transition-colors hover:bg-accent-soft"
+                        >
+                          Restore…
+                        </button>
+                      ) : null}
+                    </li>
+                  ))}
+                </ul>
+              </div>
             ) : null}
-          </AnimatePresence>
+          </Presence>
         </section>
       ) : null}
 
@@ -319,11 +297,7 @@ export default function InboxPage() {
       <TaskEditor
         open={!!editingItem}
         onClose={() => setEditingItem(null)}
-        initial={
-          editingItem?.suggestion?.task ?? {
-            title: editingItem?.content.slice(0, 120) ?? "",
-          }
-        }
+        initial={editingItem?.suggestion?.task}
         onSubmitDraft={submitEdited}
         submitLabel="Add task"
       />

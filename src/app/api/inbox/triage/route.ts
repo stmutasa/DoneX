@@ -1,9 +1,8 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
-import { aiConfigured, sweepAutoDismissable, triageInboxItem } from "@/lib/ai";
+import { aiConfigured, triageInboxItem, triageItems } from "@/lib/ai";
 import { inboxRepo } from "@/lib/db/repos";
-import { mapLimit } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
@@ -34,14 +33,12 @@ export async function POST(req: Request): Promise<Response> {
     }
   }
 
-  const swept = sweepAutoDismissable();
-
   const pending = inboxRepo
-    .list({ status: "new" })
+    .list()
     .filter((item) => item.suggestion === null)
     .slice(0, 30);
 
-  const settled = await mapLimit(pending, 2, (item) => triageInboxItem(item.id));
+  const settled = await triageItems(pending.map((item) => item.id));
   const firstFailure = settled.find((r) => r.status === "rejected");
   const failure = firstFailure
     ? firstFailure.reason instanceof Error
@@ -49,9 +46,8 @@ export async function POST(req: Request): Promise<Response> {
       : "Could not triage"
     : undefined;
 
-  const items = inboxRepo.list({ status: "new" });
   let kept = 0;
-  let dismissed = swept;
+  let dismissed = 0;
   let updated = 0;
   // A failed item is still waiting in the inbox, but nothing has looked at it
   // yet, so it is not "kept for review".
@@ -72,5 +68,5 @@ export async function POST(req: Request): Promise<Response> {
   if (failure && pending.length > 0 && failed === pending.length) {
     return NextResponse.json({ error: failure }, { status: 502 });
   }
-  return NextResponse.json({ items, kept, dismissed, updated, failed, ...(failure ? { failure } : {}) });
+  return NextResponse.json({ kept, dismissed, updated, failed, ...(failure ? { failure } : {}) });
 }

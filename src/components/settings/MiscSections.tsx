@@ -40,6 +40,11 @@ export function ProfileSection({ settings, mutate }: SectionProps) {
   }, []);
 
   const mismatch = !!detected && detected !== settings.tz;
+  // Every all-day date is stored anew for the new zone, and the rest of the
+  // app reads them in the one `me` names, so all of it is fetched again.
+  const adoptDetected = async () => {
+    if (await patch({ tz: detected }, "Time zone updated")) void refresh(() => true);
+  };
   const pinValid = /^\d{4,8}$/.test(pin);
   const pinsMatch = pinValid && pin === pinConfirm;
 
@@ -77,9 +82,14 @@ export function ProfileSection({ settings, mutate }: SectionProps) {
         <div className="min-w-0">
           <div className="text-[15px] text-ink">Time zone</div>
           <div className="mt-0.5 truncate text-[13px] text-muted">{settings.tz}</div>
+          {mismatch ? (
+            <div className="mt-1 text-[13px] text-faint">
+              Home’s clock, for both of you. On a trip, leave it: times you type already follow your phone.
+            </div>
+          ) : null}
         </div>
         {mismatch ? (
-          <Button size="sm" variant="primary" onClick={() => patch({ tz: detected }, "Time zone updated")}>
+          <Button size="sm" onClick={() => void adoptDetected()}>
             Use {detected}
           </Button>
         ) : null}
@@ -199,7 +209,7 @@ export function DataSection() {
     // otherwise leave it set, and picking the same file again fires nothing.
     if (fileRef.current) fileRef.current.value = "";
     const ok = await confirm({
-      title: "Import this backup?",
+      title: "Import this file?",
       message: "Existing items with the same ids will be overwritten.",
       confirmLabel: "Import",
     });
@@ -208,6 +218,7 @@ export function DataSection() {
     try {
       const text = await file.text();
       const { imported } = await dataApi.import(text);
+      void refresh(() => true);
       toast.success(`Imported ${imported} items`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Import failed");
@@ -217,7 +228,11 @@ export function DataSection() {
   };
 
   return (
-    <SettingsCard id="data" title="Data" description="Everything you’ve captured, portable.">
+    <SettingsCard
+      id="data"
+      title="Data"
+      description="Your tasks, projects, notes, history and inbox as a file other apps can read."
+    >
       <div className="flex flex-wrap gap-2">
         <a
           href={dataApi.exportUrl}

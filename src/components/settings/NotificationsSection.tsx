@@ -3,7 +3,8 @@
 import { useEffect, useState } from "react";
 import { ApiError, pushApi } from "@/lib/api";
 import { WEEKDAY_NAMES } from "@/lib/format";
-import { pushSupported, usePushDevice } from "@/lib/pushClient";
+import { NO_ALERTS_HERE, pushSupported, usePushDevice } from "@/lib/pushClient";
+import { DraftTimeInput } from "@/components/joint/DraftTimeInput";
 import { Button } from "@/components/ui/Button";
 import { Select, SwitchRow } from "@/components/ui/Field";
 import { useToast } from "@/components/ui/Toast";
@@ -58,8 +59,7 @@ export function NotificationsSection({ settings, mutate }: SectionProps) {
     >
       {!supported ? (
         <p className="rounded-2xl border border-stroke bg-sunken p-3 text-[13.5px] leading-relaxed text-muted">
-          Push isn’t available in this browser. On iPhone, install DoneX to your Home Screen first
-          (Share → Add to Home Screen), then open it from there.
+          {NO_ALERTS_HERE}
         </p>
       ) : !subscribed ? (
         <div className="space-y-2">
@@ -72,7 +72,7 @@ export function NotificationsSection({ settings, mutate }: SectionProps) {
         </div>
       ) : (
         <div className="flex flex-wrap items-center gap-2">
-          <span className="inline-flex items-center gap-1.5 rounded-full bg-ok/12 px-3 py-1.5 text-[13px] font-medium text-ok">
+          <span className="inline-flex items-center gap-1.5 rounded-full bg-ok/15 px-3 py-1.5 text-[13px] font-medium text-ok">
             Enabled on this device
           </span>
           <Button size="sm" loading={testing} onClick={sendTest}>
@@ -98,11 +98,10 @@ export function NotificationsSection({ settings, mutate }: SectionProps) {
       {n.briefingEnabled ? (
         <div className="flex items-center justify-between gap-3 pl-1">
           <span className="text-[13.5px] text-muted">Briefing time</span>
-          <input
-            type="time"
+          <DraftTimeInput
             value={n.briefingTime}
             aria-label="Briefing time"
-            onChange={(e) => void patch({ notifications: { briefingTime: e.target.value } })}
+            onSave={(v) => patch({ notifications: { briefingTime: v } })}
             className="h-11 w-[128px] rounded-xl border border-stroke bg-sunken px-3 text-[15px] text-ink outline-none"
           />
         </div>
@@ -110,7 +109,7 @@ export function NotificationsSection({ settings, mutate }: SectionProps) {
 
       <SwitchRow
         label="Bedtime"
-        description="No email checking (or the pings that come with it) between these hours."
+        description="Between these hours email isn’t checked and nothing in your Inbox is sorted, so neither pings you."
         checked={n.quietHoursEnabled}
         onChange={(v) => void patch({ notifications: { quietHoursEnabled: v } })}
       />
@@ -118,21 +117,19 @@ export function NotificationsSection({ settings, mutate }: SectionProps) {
         <div className="flex items-center gap-3 pl-1">
           <div className="flex-1">
             <div className="mb-1.5 text-[13px] font-medium text-muted">From</div>
-            <input
-              type="time"
+            <DraftTimeInput
               value={n.quietStart}
               aria-label="Bedtime start"
-              onChange={(e) => void patch({ notifications: { quietStart: e.target.value } })}
+              onSave={(v) => patch({ notifications: { quietStart: v } })}
               className="h-11 w-full rounded-xl border border-stroke bg-sunken px-3 text-[15px] text-ink outline-none"
             />
           </div>
           <div className="flex-1">
             <div className="mb-1.5 text-[13px] font-medium text-muted">Until</div>
-            <input
-              type="time"
+            <DraftTimeInput
               value={n.quietEnd}
               aria-label="Bedtime end"
-              onChange={(e) => void patch({ notifications: { quietEnd: e.target.value } })}
+              onSave={(v) => patch({ notifications: { quietEnd: v } })}
               className="h-11 w-full rounded-xl border border-stroke bg-sunken px-3 text-[15px] text-ink outline-none"
             />
           </div>
@@ -159,11 +156,10 @@ export function NotificationsSection({ settings, mutate }: SectionProps) {
           </Select>
           <div className="w-[128px] shrink-0">
             <div className="mb-1.5 text-[13px] font-medium text-muted">Time</div>
-            <input
-              type="time"
+            <DraftTimeInput
               value={n.weeklyTime}
               aria-label="Weekly review time"
-              onChange={(e) => void patch({ notifications: { weeklyTime: e.target.value } })}
+              onSave={(v) => patch({ notifications: { weeklyTime: v } })}
               className="h-11 w-full rounded-xl border border-stroke bg-sunken px-3 text-[15px] text-ink outline-none"
             />
           </div>

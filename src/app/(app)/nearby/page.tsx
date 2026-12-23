@@ -1,13 +1,13 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import { locationApi, nearbyApi } from "@/lib/api";
 import type { NearbyTask, Task } from "@/lib/types";
 import { dueLabel } from "@/lib/format";
 import { distanceLabel } from "@/lib/utils";
 import { Page } from "@/components/shell/Page";
 import { IconButton } from "@/components/ui/Button";
+import { Presence } from "@/components/ui/Presence";
 import { EmptyState, PageHeader, SkeletonRows } from "@/components/ui/Misc";
 import { IconExternal, IconMapPin, IconRefresh, IconX } from "@/components/ui/icons";
 import { TaskEditor } from "@/components/tasks/TaskEditor";
@@ -97,61 +97,55 @@ export default function NearbyPage() {
           <EmptyState
             emoji="📍"
             title="No errands have places yet"
-            message="Attach a place when editing a task — or tell the assistant “add pick up prescription at CVS”."
+            message="Give a task outside your projects a place, and it shows up here by distance."
           />
         )
       ) : (
-        <ul className="space-y-2">
-          <AnimatePresence initial={false} mode="popLayout">
+        <ul className="-mt-2 flow-root">
+          <Presence>
             {rows.map(({ task, distanceKm }) => (
-              <motion.li
-                key={task.id}
-                layout
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0, scale: 0.97, transition: { duration: 0.15 } }}
-                transition={{ type: "spring", stiffness: 460, damping: 40 }}
-                className="card flex items-center gap-2 p-3"
-              >
-                <button
-                  type="button"
-                  onClick={() => setEditing(task)}
-                  aria-label={`Edit ${task.title}`}
-                  className="flex min-w-0 flex-1 items-start gap-3 text-left"
-                >
-                  <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-accent-soft text-accent">
-                    <IconMapPin className="h-[18px] w-[18px]" />
-                  </span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate text-[15px] leading-snug text-ink">
-                      {task.title}
-                    </span>
-                    <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
-                      <span className="truncate">
-                        {task.location?.name}
-                        {distanceKm >= 0 ? ` · ${distanceLabel(distanceKm)}` : ""}
-                      </span>
-                      {task.dueAt ? (
-                        <span className="text-faint">{dueLabel(task.dueAt, task.allDay)}</span>
-                      ) : null}
-                    </span>
-                  </span>
-                </button>
-
-                {task.location ? (
-                  <a
-                    href={`https://www.google.com/maps/dir/?api=1&destination=${task.location.lat},${task.location.lng}`}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-2xl px-3 text-[13px] font-medium text-muted transition-colors hover:bg-accent-soft hover:text-ink"
+              <li key={task.id} className="leaves-row mt-2">
+                <div className="card flex items-center gap-2 p-3">
+                  <button
+                    type="button"
+                    onClick={() => setEditing(task)}
+                    aria-label={`Edit ${task.title}`}
+                    className="flex min-w-0 flex-1 items-start gap-3 text-left"
                   >
-                    Directions
-                    <IconExternal className="h-3.5 w-3.5" />
-                  </a>
-                ) : null}
-              </motion.li>
+                    <span className="grid h-9 w-9 shrink-0 place-items-center rounded-full bg-accent-soft text-accent">
+                      <IconMapPin className="h-[18px] w-[18px]" />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-[15px] leading-snug text-ink">
+                        {task.title}
+                      </span>
+                      <span className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-[12px] text-muted">
+                        <span className="truncate">
+                          {task.location?.name}
+                          {distanceKm >= 0 ? ` · ${distanceLabel(distanceKm)}` : ""}
+                        </span>
+                        {task.dueAt ? (
+                          <span className="text-faint">{dueLabel(task.dueAt, task.allDay)}</span>
+                        ) : null}
+                      </span>
+                    </span>
+                  </button>
+
+                  {task.location ? (
+                    <a
+                      href={`https://www.google.com/maps/dir/?api=1&destination=${task.location.lat},${task.location.lng}`}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex min-h-[44px] shrink-0 items-center gap-1.5 rounded-2xl px-3 text-[13px] font-medium text-muted transition-colors hover:bg-accent-soft hover:text-ink"
+                    >
+                      Directions
+                      <IconExternal className="h-3.5 w-3.5" />
+                    </a>
+                  ) : null}
+                </div>
+              </li>
             ))}
-          </AnimatePresence>
+          </Presence>
         </ul>
       )}
 

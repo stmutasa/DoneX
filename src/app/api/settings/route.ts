@@ -2,12 +2,13 @@ import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { autoPickModelIfNeeded, lastFallbackEvent, refreshFallbackModel } from "@/lib/ai";
 import { requireOwner } from "@/lib/auth";
-import { settingsRepo } from "@/lib/db/repos";
+import { getDb } from "@/lib/db";
+import { settingsRepo, tasksRepo } from "@/lib/db/repos";
 import { JOINT_COLOR_IDS } from "@/lib/jointColors";
 import { classifyCalendarLink } from "@/lib/calendarLinks";
 import { resolveAiPatch } from "@/lib/aiModels";
 import { KEY_ENV, keyFor } from "@/lib/ai/provider";
-import type { AIProviderKind, AiKeyEvent, AppSettings, MaskedSettings, SecretMark } from "@/lib/types";
+import type { AIProviderKind, AppSettings, MaskedSettings, SecretMark } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
@@ -18,19 +19,14 @@ function last4(secret: string): string {
 }
 
 /** Whether a provider has a key and where it comes from — never the key itself. */
-function keyMark(kind: AIProviderKind, ai: AppSettings["ai"]): SecretMark {
-  const k = keyFor(kind, ai);
-  return {
-    set: !!k.key,
-    last4: last4(k.key),
-    source: k.source,
-    envVar: KEY_ENV[kind],
-    storedCopy: k.storedCopy,
-  };
+function keyMark(kind: AIProviderKind): SecretMark {
+  const key = keyFor(kind);
+  return { set: !!key, last4: last4(key), envVar: KEY_ENV[kind] };
 }
 
 function maskSettings(settings: AppSettings): MaskedSettings {
-  const { ai, google, vapid, pinHash, joint, ...rest } = settings;
+  // vapid is named here to keep the private push key out of `rest`.
+  const { ai, google, vapid: _vapid, pinHash, joint, ...rest } = settings;
   return {
     ...rest,
     hasPin: !!pinHash,
@@ -65,10 +61,10 @@ function maskSettings(settings: AppSettings): MaskedSettings {
       fallbackProvider: ai.fallbackProvider,
       fallbackModel: ai.fallbackModel,
       fallbackModelPinned: ai.fallbackModelPinned,
-      openaiKey: keyMark("openai", ai),
-      anthropicKey: keyMark("anthropic", ai),
-      geminiKey: keyMark("gemini", ai),
-      customKey: keyMark("custom", ai),
+      openaiKey: keyMark("openai"),
+      anthropicKey: keyMark("anthropic"),
+      geminiKey: keyMark("gemini"),
+      customKey: keyMark("custom"),
     },
     google: {
       clientId: google.clientId,
@@ -77,19 +73,16 @@ function maskSettings(settings: AppSettings): MaskedSettings {
       clientSecret: { set: !!google.clientSecret, last4: last4(google.clientSecret) },
       mapsApiKey: { set: !!google.mapsApiKey, last4: last4(google.mapsApiKey) },
     },
-    pushConfigured: !!vapid,
     aiFallback: lastFallbackEvent(),
-    aiKeyLog: readKeyLog(),
   };
 }
 
-const aiPatchSchema = z.object({
+// Strict, so that a pasted AI key is refused rather than dropped without a
+// word: those are set in Railway.
+const aiPatchSchema = z.strictObject({
   provider: z.enum(["openai", "anthropic", "gemini", "custom"]).optional(),
   model: z.string().optional(),
-  openaiKey: z.string().optional(),
-  anthropicKey: z.string().optional(),
   customBaseUrl: z.string().optional(),
-  customKey: z.string().optional(),
   customModel: z.string().optional(),
   // fallbackModel is the resolved one — set fallbackModelPinned to choose it.
   fallbackModelPinned: z.string().max(200).optional(),
@@ -143,7 +136,6 @@ function knownTimeZone(tz: string): boolean {
 const patchSchema = z.object({
   tz: z.string().refine(knownTimeZone).optional(),
   features: featuresPatchSchema.optional(),
-  theme: z.enum(["system", "light", "dark"]).optional(),
   ai: aiPatchSchema.optional(),
   voice: voicePatchSchema.optional(),
   notifications: notificationsPatchSchema.optional(),
@@ -172,32 +164,6 @@ const patchSchema = z.object({
     .optional(),
 });
 
-const KEY_LOG = "ai.keyLog";
-const KEY_PROVIDER = { openaiKey: "openai", anthropicKey: "anthropic", customKey: "custom" } as const;
-
-/**
- * A key vanishing is otherwise invisible after the fact — the value is simply
- * empty. Keeping the last few saves and clears means the next "why was my key
- * gone?" can be answered from the screen rather than guessed at.
- */
-function logKeyChange(provider: AiKeyEvent["provider"], action: AiKeyEvent["action"]): void {
-  try {
-    const next = [{ at: new Date().toISOString(), provider, action }, ...readKeyLog()].slice(0, 12);
-    settingsRepo.setKV(KEY_LOG, JSON.stringify(next));
-  } catch {
-    // bookkeeping only
-  }
-}
-
-function readKeyLog(): AiKeyEvent[] {
-  try {
-    const raw = JSON.parse(settingsRepo.getKV(KEY_LOG) ?? "[]");
-    return Array.isArray(raw) ? (raw as AiKeyEvent[]) : [];
-  } catch {
-    return [];
-  }
-}
-
 export async function GET() {
   const gate = await requireOwner();
   if (gate) return gate;
@@ -217,27 +183,11 @@ export async function PATCH(req: NextRequest) {
   const data = parsed.data;
   const patch: DeepPartial<AppSettings> = { ...data };
 
+  if (data.ai) {
+    patch.ai = resolveAiPatch(settingsRepo.getApp().ai, data.ai);
+  }
   // Secret fields: "" means "leave unchanged" (drop from patch), the literal
   // "__clear__" means "wipe it" (store as real empty string).
-  if (data.ai) {
-    const ai = { ...data.ai };
-    // Keys are read from Railway's variables now. The only thing the app
-    // still does with a key is delete an older copy it stored itself.
-    for (const key of ["openaiKey", "anthropicKey", "customKey"] as const) {
-      if (ai[key] === "") delete ai[key];
-      else if (ai[key] === "__clear__") ai[key] = "";
-      else if (ai[key] !== undefined) {
-        const envVar = KEY_ENV[KEY_PROVIDER[key]];
-        return NextResponse.json(
-          { error: `API keys are set in Railway now — add ${envVar} under your service's Variables.` },
-          { status: 400 },
-        );
-      }
-      if (ai[key] !== undefined) logKeyChange(KEY_PROVIDER[key], "cleared");
-    }
-
-    patch.ai = resolveAiPatch(settingsRepo.getApp().ai, ai);
-  }
   if (data.joint) {
     const joint = { ...data.joint };
     for (const key of ["ownerIcsUrl", "partnerIcsUrl"] as const) {
@@ -264,28 +214,19 @@ export async function PATCH(req: NextRequest) {
     patch.google = google;
   }
 
-  settingsRepo.updateApp(patch);
+  const { tz } = settingsRepo.getApp();
+  getDb().transaction(() => {
+    settingsRepo.updateApp(patch);
+    if (data.tz && data.tz !== tz) tasksRepo.rezone(tz, data.tz);
+  })();
 
   if (data.ai) {
-    try {
-      await autoPickModelIfNeeded();
-    } catch {
-      // best-effort only — provider may not be reachable yet
-    }
-    // Picking a standby provider immediately resolves its newest model, so the
-    // response already carries what the UI should display.
-    if (
-      data.ai.fallbackProvider !== undefined ||
-      data.ai.fallbackModelPinned !== undefined ||
-      data.ai.anthropicKey ||
-      data.ai.openaiKey
-    ) {
-      try {
-        await refreshFallbackModel();
-      } catch {
-        // best-effort
-      }
-    }
+    // Settle on real models now, so the answer already carries what the screen
+    // should show. Neither throws when a provider can't be reached. A backup on
+    // Custom runs on that provider's own two boxes.
+    const { fallbackProvider, fallbackModelPinned, customModel, customBaseUrl } = data.ai;
+    const backupMoved = [fallbackProvider, fallbackModelPinned, customModel, customBaseUrl].some((v) => v !== undefined);
+    await Promise.all([autoPickModelIfNeeded(), backupMoved ? refreshFallbackModel() : null]);
   }
 
   return NextResponse.json(maskSettings(settingsRepo.getApp()));

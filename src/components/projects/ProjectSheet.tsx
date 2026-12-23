@@ -45,7 +45,9 @@ export function ProjectSheet({
     setName(project?.name ?? "");
     setIcon(project?.icon || DEFAULT_PROJECT_ICON);
     setColor(project?.color || DEFAULT_PROJECT_COLOR);
-  }, [open, project]);
+    // By id: a refreshed list brings a new object, which must not undo typing.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [open, project?.id]);
 
   const submit = async () => {
     if (savingRef.current) return;

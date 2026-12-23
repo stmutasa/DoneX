@@ -8,17 +8,30 @@
  * node-ical, overrides and cancellations included.
  */
 import "server-only";
-import ical, { type EventInstance, type VEvent } from "node-ical";
+import ical, { type CalendarResponse, type EventInstance, type VEvent } from "node-ical";
 import type { CalendarEvent } from "@/lib/types";
 import { addDaysToDateKey, isoFromLocal } from "@/lib/utils";
 
 const CACHE_MS = 10 * 60 * 1000;
-const cache = new Map<string, { at: number; body: string }>();
+/** How long the last good copy stands in for a host that isn't answering. */
+const STALE_MS = 24 * 60 * 60 * 1000;
+/** After a failed try, how long before the host is asked again. */
+const RETRY_MS = 60 * 1000;
+/** How long a screen waits for a slow host when there is a copy to show. */
+const PATIENCE_MS = 4_000;
 
-function normalizeUrl(raw: string): string {
-  const url = raw.trim();
-  return url.replace(/^webcal:\/\//i, "https://");
+/** Parsed, not raw: reading a big feed costs far more than expanding it. */
+interface Kept {
+  /** when `feed` was downloaded */
+  at: number;
+  until: number;
+  feed?: CalendarResponse;
+  /** why the last try failed, when there is no copy to show instead */
+  err?: unknown;
 }
+const cache = new Map<string, Kept>();
+/** One download per feed at a time, however many screens ask at once. */
+const loading = new Map<string, Promise<CalendarResponse>>();
 
 /** Carries the HTTP status so callers can explain *why* a feed failed —
  *  a 404 on a Google "public address" means the calendar simply isn't public. */
@@ -31,22 +44,83 @@ export class IcsFetchError extends Error {
   }
 }
 
-async function fetchIcsBody(url: string): Promise<string> {
-  const hit = cache.get(url);
-  if (hit && Date.now() - hit.at < CACHE_MS) return hit.body;
+function normalizeUrl(raw: string): string {
+  const url = raw.trim();
+  return url.replace(/^webcal:\/\//i, "https://");
+}
+
+async function download(url: string): Promise<CalendarResponse> {
   let res: Response;
+  let body: string;
   try {
     res = await fetch(url, {
       signal: AbortSignal.timeout(15_000),
       headers: { accept: "text/calendar, text/plain, */*" },
     });
+    body = res.ok ? await res.text() : "";
   } catch {
     throw new IcsFetchError("Could not reach the calendar host", 0);
   }
   if (!res.ok) throw new IcsFetchError(`Calendar feed answered HTTP ${res.status}`, res.status);
-  const body = await res.text();
-  cache.set(url, { at: Date.now(), body });
-  return body;
+  // A sign-in or maintenance page answers 200 too, and parses as no events.
+  if (!/BEGIN:VCALENDAR/i.test(body)) throw new IcsFetchError("That isn't a calendar feed", 415);
+  try {
+    return ical.sync.parseICS(body);
+  } catch (err) {
+    console.error("[ics] unreadable feed", err instanceof Error ? err.message : err);
+    throw new IcsFetchError("That calendar feed can't be read", 422);
+  }
+}
+
+/** A host having a bad moment, not one saying the link is gone (404, 403…). */
+const passing = (err: unknown) =>
+  err instanceof IcsFetchError && (err.status === 0 || err.status === 415 || err.status === 429 || err.status >= 500);
+
+/** Download a feed into the cache; a passing failure leaves the last good copy there. */
+async function refresh(url: string): Promise<CalendarResponse> {
+  try {
+    const feed = await download(url);
+    cache.set(url, { at: Date.now(), until: Date.now() + CACHE_MS, feed });
+    return feed;
+  } catch (err) {
+    const kept = cache.get(url);
+    const last = kept?.feed && passing(err) && Date.now() - kept.at < STALE_MS ? kept.feed : undefined;
+    cache.set(url, { at: kept?.at ?? 0, until: Date.now() + RETRY_MS, feed: last, err });
+    if (last && kept) {
+      const why = err instanceof Error ? err.message : err;
+      console.error(`[ics] ${why}; showing the copy from ${new Date(kept.at).toISOString()}`);
+    }
+    throw err;
+  } finally {
+    loading.delete(url);
+  }
+}
+
+async function loadFeed(url: string, fresh = false): Promise<CalendarResponse> {
+  const kept = cache.get(url);
+  if (!fresh && kept && Date.now() < kept.until) {
+    if (kept.feed) return kept.feed;
+    throw kept.err;
+  }
+  let job = loading.get(url);
+  if (!job) {
+    job = refresh(url);
+    loading.set(url, job);
+  }
+  const copy = kept && Date.now() - kept.at < STALE_MS ? kept.feed : undefined;
+  if (fresh || !copy) return job;
+
+  // There is a copy: don't hold the screen up for a host that takes its time.
+  // The download carries on, for the next one to ask.
+  const patience = new Promise<CalendarResponse>((resolve) => {
+    setTimeout(() => resolve(copy), PATIENCE_MS);
+  });
+  try {
+    return await Promise.race([job, patience]);
+  } catch (err) {
+    if (cache.get(url)?.feed) return copy;
+    throw err;
+  }
 }
 
 interface IcsWindowArgs {
@@ -55,7 +129,11 @@ interface IcsWindowArgs {
   to: Date;
   /** IANA zone whose midnights bound an all-day event; the server's when omitted */
   tz?: string;
+  /** skip the kept copy: what Settings' Test button is asking about */
+  fresh?: boolean;
 }
+
+type EventWindow = Omit<IcsWindowArgs, "url" | "fresh">;
 
 const DAY_MS = 24 * 60 * 60 * 1000;
 /** Plenty for a 45-day window; stops a runaway rule from flooding the view. */
@@ -85,19 +163,35 @@ function zoneOf(d: Date): string | undefined {
  * events as bare "YYYY-MM-DD" dates with an exclusive end, the way Google
  * sends them.
  */
-export function eventsFromIcs(body: string, { from, to, tz }: Omit<IcsWindowArgs, "url">): CalendarEvent[] {
-  const parsed = ical.sync.parseICS(body);
+export function eventsFromIcs(body: string, window: EventWindow): CalendarEvent[] {
+  return eventsFromFeed(ical.sync.parseICS(body), window);
+}
+
+/** An invitation to a few dates of someone else's series arrives as those
+ *  dates alone, sharing a UID, with no series to hang them on. node-ical keeps
+ *  each under two keys of the first one's `recurrences`. */
+function occurrencesOf(ev: VEvent): VEvent[] {
+  const { rrule, recurrenceid, recurrences } = ev as VEvent & {
+    recurrenceid?: Date;
+    recurrences?: Record<string, VEvent & { recurrenceid?: Date }>;
+  };
+  if (rrule || !recurrenceid || !recurrences) return [ev];
+  const byDate = new Map(Object.values(recurrences).map((o) => [Number(o.recurrenceid), o]));
+  return [...byDate.values()].map((o) => ({ ...o, recurrences: undefined }) as VEvent);
+}
+
+function eventsFromFeed(parsed: CalendarResponse, { from, to, tz }: EventWindow): CalendarEvent[] {
   const zone = tz || Intl.DateTimeFormat().resolvedOptions().timeZone;
   const fromMs = from.getTime();
   const toMs = to.getTime();
   // An all-day event runs from local midnight to local midnight where you live.
   const midnight = (key: string) => Date.parse(isoFromLocal(key, "00:00", zone));
   const out: { at: number; event: CalendarEvent }[] = [];
+  const found = Object.entries(parsed).flatMap(([key, item]) =>
+    item?.type === "VEVENT" ? occurrencesOf(item as VEvent).map((ev) => [key, ev] as const) : [],
+  );
 
-  for (const key of Object.keys(parsed)) {
-    const item = parsed[key];
-    if (!item || item.type !== "VEVENT") continue;
-    const ev = item as VEvent;
+  for (const [key, ev] of found) {
     if (ev.status === "CANCELLED" || !ev.start) continue;
 
     let instances: EventInstance[];
@@ -155,7 +249,6 @@ export function eventsFromIcs(body: string, { from, to, tz }: Omit<IcsWindowArgs
 }
 
 /** Events (recurrences expanded) between from/to. Throws on unreachable feeds. */
-export async function icsEventsBetween({ url, ...window }: IcsWindowArgs): Promise<CalendarEvent[]> {
-  const body = await fetchIcsBody(normalizeUrl(url));
-  return eventsFromIcs(body, window);
+export async function icsEventsBetween({ url, fresh, ...window }: IcsWindowArgs): Promise<CalendarEvent[]> {
+  return eventsFromFeed(await loadFeed(normalizeUrl(url), fresh), window);
 }

@@ -14,7 +14,7 @@ import type {
   TaskPatch,
 } from "@/lib/types";
 import { allDayKey, toDateInput } from "@/lib/format";
-import { addDaysToDateKey, isoFromLocal, localDateKey } from "@/lib/utils";
+import { isoFromLocal, localDateKey, weekdayOfKey } from "@/lib/utils";
 
 export interface FormState {
   title: string;
@@ -32,6 +32,8 @@ export interface FormState {
   assignedTo: "" | SessionRole;
   /** dueDate was filled in from the repeat rule rather than picked */
   dateFromRepeat: boolean;
+  /** The repeat was chosen before any date, so its day is the date's, whatever that becomes. */
+  ruleFollowsDate: boolean;
 }
 
 const DATE_KEY_RE = /^\d{4}-\d{2}-\d{2}$/;
@@ -97,6 +99,7 @@ export function stateFrom(
     recurrence: src?.recurrence ?? null,
     location: src?.location ?? null,
     dateFromRepeat: false,
+    ruleFollowsDate: false,
   };
 }
 
@@ -130,6 +133,33 @@ export function buildDraft(s: FormState, tz: string): TaskDraft {
 }
 
 /**
+ * The form with a date picked. A repeat chosen before any date filled one in
+ * from itself; picking the real one moves the repeat onto that day. Typing a
+ * date reports one after nearly every key, so it keeps following.
+ */
+export function withDueDate(s: FormState, dueDate: string): FormState {
+  let { recurrence } = s;
+  if (s.ruleFollowsDate && dueDate && recurrence) {
+    if (recurrence.freq === "monthly") recurrence = { ...recurrence, byMonthDay: Number(dueDate.slice(8)) };
+    if (recurrence.freq === "weekly" && (recurrence.byWeekday?.length ?? 0) < 2) {
+      recurrence = { ...recurrence, byWeekday: [weekdayOfKey(dueDate)] };
+    }
+  }
+  return { ...s, dueDate, recurrence, dateFromRepeat: false };
+}
+
+/**
+ * The task changed elsewhere while it was open here: every field nobody has
+ * touched since `base` takes its new value, and the edits stay.
+ */
+export function mergeState(form: FormState, base: FormState, next: FormState): FormState {
+  const same = (key: keyof FormState) => JSON.stringify(form[key]) === JSON.stringify(base[key]);
+  return Object.fromEntries(
+    (Object.keys(next) as (keyof FormState)[]).map((key) => [key, same(key) ? next[key] : form[key]]),
+  ) as unknown as FormState;
+}
+
+/**
  * Only the fields that differ between two drafts. Resending an unchanged
  * dueAt would clear the reminder flag and re-encode the date, so an edit
  * sends just what the user touched.
@@ -147,42 +177,6 @@ export function changedFields(before: TaskDraft, after: TaskDraft): TaskPatch {
     patch.allDay = after.allDay ?? false;
   }
   return patch as TaskPatch;
-}
-
-function parseKey(key: string): [number, number, number] {
-  const [y, m, d] = key.split("-").map(Number);
-  return [y, m, d];
-}
-
-function daysInMonth(y: number, m: number): number {
-  return new Date(Date.UTC(y, m, 0)).getUTCDate();
-}
-
-function keyOf(y: number, m: number, d: number): string {
-  return `${y}-${String(m).padStart(2, "0")}-${String(d).padStart(2, "0")}`;
-}
-
-/** The first day on or after `today` ("YYYY-MM-DD") that a repeat rule lands on. */
-export function firstOccurrenceKey(rule: RecurrenceRule, today: string): string {
-  if (rule.freq === "weekly") {
-    const days = (rule.byWeekday ?? []).filter((d) => d >= 0 && d <= 6);
-    if (!days.length) return today;
-    for (let i = 0; i < 7; i++) {
-      const key = addDaysToDateKey(today, i);
-      const [y, m, d] = parseKey(key);
-      if (days.includes(new Date(Date.UTC(y, m - 1, d)).getUTCDay())) return key;
-    }
-    return today;
-  }
-  if (rule.freq === "monthly" && rule.byMonthDay) {
-    const [y, m, d] = parseKey(today);
-    const want = rule.byMonthDay;
-    const thisMonth = Math.min(want, daysInMonth(y, m));
-    if (thisMonth >= d) return keyOf(y, m, thisMonth);
-    const [ny, nm] = m === 12 ? [y + 1, 1] : [y, m + 1];
-    return keyOf(ny, nm, Math.min(want, daysInMonth(ny, nm)));
-  }
-  return today;
 }
 
 /**

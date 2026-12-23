@@ -16,7 +16,7 @@ const VARIANTS: Record<ButtonVariant, string> = {
 };
 
 const SIZES: Record<ButtonSize, string> = {
-  sm: "h-9 px-3 text-[13px] rounded-xl gap-1.5",
+  sm: "h-9 px-3 text-[13px] rounded-xl gap-1.5 whitespace-nowrap",
   md: "min-h-[44px] px-4 text-sm rounded-2xl gap-2",
   lg: "min-h-[52px] px-5 text-[15px] rounded-2xl gap-2",
 };
@@ -87,7 +87,8 @@ export const IconButton = forwardRef<HTMLButtonElement, IconButtonProps>(functio
         size === "md" ? "h-11 w-11" : "h-9 w-9",
         VARIANTS[variant],
         variant === "ghost" && "border-0",
-        active && "text-accent",
+        // Over the variant's own colour, whichever the stylesheet lists last.
+        active && "!text-accent",
         "disabled:opacity-40",
         className,
       )}

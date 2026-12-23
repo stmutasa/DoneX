@@ -40,6 +40,7 @@ export function UsageSection() {
   const [days, setDays] = useState<number>(7);
   const { data, isLoading, mutate } = useSWR<UsagePayload>(`/api/usage?days=${days}`, fetcher, {
     refreshInterval: 5 * 60_000,
+    keepPreviousData: true,
   });
 
   const reset = async () => {
@@ -71,8 +72,7 @@ export function UsageSection() {
         <p className="text-[13px] text-muted">Couldn’t load your usage just now.</p>
       ) : data.headline.all.calls === 0 ? (
         <p className="rounded-2xl border border-stroke bg-sunken px-3.5 py-3 text-[13px] leading-relaxed text-muted">
-          Nothing recorded yet. Counting starts with the next briefing, triage run or chat —
-          history from before this update isn’t included.
+          Nothing recorded yet. Counting starts with the next briefing, triage run or chat.
         </p>
       ) : (
         <>

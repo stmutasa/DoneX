@@ -8,8 +8,8 @@
  * work the other person has taken on. A wrong or retired token is a plain
  * 404, so the link's existence isn't something you can probe for.
  */
-import crypto from "crypto";
 import { NextResponse, type NextRequest } from "next/server";
+import { tokenMatches } from "@/lib/auth";
 import { projectsRepo, settingsRepo, tasksRepo } from "@/lib/db/repos";
 import { buildFeed, renderMarkdown } from "@/lib/shareFeed";
 
@@ -52,10 +52,4 @@ export async function GET(req: NextRequest, { params }: { params: Promise<{ toke
   return new NextResponse(renderMarkdown(feed), {
     headers: { ...headers, "content-type": "text/markdown; charset=utf-8" },
   });
-}
-
-function tokenMatches(provided: string, expected: string): boolean {
-  const a = Buffer.from(provided);
-  const b = Buffer.from(expected);
-  return a.length === b.length && crypto.timingSafeEqual(a, b);
 }

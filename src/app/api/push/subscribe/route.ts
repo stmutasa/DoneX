@@ -1,7 +1,9 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { z } from "zod";
 import { currentSession, requireSession } from "@/lib/auth";
-import { pushRepo } from "@/lib/db/repos";
+import { pushRepo, settingsRepo } from "@/lib/db/repos";
+import { resolveOrigin } from "@/lib/google/oauth";
+import { KV_APP_ORIGIN } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
 
@@ -40,5 +42,8 @@ export async function POST(request: NextRequest) {
   const session = await currentSession();
   if (!session) return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   pushRepo.add(parsed.data.subscription, session.role, session.token);
+  // The contact alerts are signed with (push.ts), when APP_URL isn't set.
+  const origin = resolveOrigin(request);
+  if (origin.startsWith("https://")) settingsRepo.setKV(KV_APP_ORIGIN, origin);
   return NextResponse.json({ ok: true });
 }

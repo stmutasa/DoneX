@@ -4,13 +4,16 @@ import path from "path";
 import zlib from "zlib";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 
+vi.mock("@/lib/auth", async (original) => ({ ...(await original<object>()), requireOwner: async () => null }));
+
 // A throwaway data directory per run, so the real one is never touched.
 const DIR = fs.mkdtempSync(path.join(os.tmpdir(), "donex-backup-"));
 process.env.DATA_DIR = DIR;
 
 const backup = await import("@/lib/backup");
 const { getDb } = await import("@/lib/db");
-const { tasksRepo, notesRepo, settingsRepo } = await import("@/lib/db/repos");
+const { tasksRepo, notesRepo, settingsRepo, usageRepo } = await import("@/lib/db/repos");
+const { isoFromLocal, localDateKey } = await import("@/lib/utils");
 
 beforeAll(() => {
   settingsRepo.updateApp({ tz: "America/New_York" });
@@ -47,6 +50,31 @@ describe("snapshots", () => {
     const listed = backup.listSnapshots().find((s) => s.name === snap.name);
     expect(listed?.counts.tasks).toBe(2);
     expect(listed?.kind).toBe("manual");
+  });
+
+  it("fails, rather than saving an empty table, when one can't be read", () => {
+    const before = backup.listSnapshots().length;
+    getDb().exec("ALTER TABLE notes RENAME TO notes_away");
+    try {
+      expect(() => backup.runBackup("weekly")).toThrow(/notes/);
+    } finally {
+      getDb().exec("ALTER TABLE notes_away RENAME TO notes");
+    }
+    expect(backup.readStatus().lastOk).toBe(false);
+    expect(backup.listSnapshots()).toHaveLength(before);
+  });
+
+  it("still restores when a table can't be read, and leaves that one out of the undo copy", () => {
+    const snap = backup.runBackup("manual");
+    getDb().exec("ALTER TABLE google_tokens RENAME TO google_tokens_away");
+    try {
+      const { safetyCopy } = backup.restoreSnapshot(snap.name, false);
+      const { counts } = backup.listSnapshots().find((s) => s.name === safetyCopy)!;
+      expect(counts.tasks).toBeGreaterThan(0);
+      expect(counts).not.toHaveProperty("google_tokens");
+    } finally {
+      getDb().exec("ALTER TABLE google_tokens_away RENAME TO google_tokens");
+    }
   });
 
   it("lists newest first", () => {
@@ -111,13 +139,80 @@ describe("restore", () => {
   });
 });
 
+describe("a downloaded backup", () => {
+  const send = async (body: Buffer | string) => {
+    const { POST } = await import("@/app/api/backups/route");
+    const { NextRequest } = await import("next/server");
+    const res = await POST(
+      new NextRequest("http://local/api/backups", {
+        method: "POST",
+        body: typeof body === "string" ? body : new Uint8Array(body),
+        headers: { "content-type": "application/octet-stream" },
+      }),
+    );
+    return { status: res.status, json: (await res.json()) as { error?: string; snapshot?: { name: string; kind: string } } };
+  };
+
+  it("goes back in, zipped or not, and restores onto an empty app", async () => {
+    const made = backup.writeSnapshot("weekly");
+    const file = backup.readSnapshot(made.name);
+    backup.deleteSnapshot(made.name);
+    getDb().exec("DELETE FROM tasks; DELETE FROM notes");
+    const before = backup.readStatus();
+
+    for (const body of [file, zlib.gunzipSync(file)]) {
+      const { status, json } = await send(body);
+      expect(status).toBe(200);
+      // A name of its own and a kind of its own: it takes no weekly one's place.
+      expect(json.snapshot).toMatchObject({ kind: "uploaded", createdAt: made.createdAt, counts: made.counts });
+      expect(json.snapshot!.name).not.toBe(made.name);
+      expect(backup.restoreSnapshot(json.snapshot!.name, false).restored.tasks).toBe(2);
+      backup.deleteSnapshot(json.snapshot!.name);
+    }
+    expect(notesRepo.list()[0].content).toBe("keep me");
+    // It says nothing about when this server was last backed up.
+    expect(backup.readStatus()).toEqual(before);
+  });
+
+  it("is refused, with a reason and nothing written, when it is something else", async () => {
+    const good = backup.readSnapshot(backup.writeSnapshot("manual").name);
+    const count = backup.listSnapshots().length;
+    const cases: [Buffer | string, RegExp][] = [
+      ["nonsense", /not a DoneX backup/],
+      [good.subarray(0, good.length - 200), /damaged/],
+      ["null", /not a DoneX backup/],
+      [JSON.stringify({ app: "Other", version: 2, data: {} }), /not a DoneX backup/],
+      [JSON.stringify({ app: "DoneX", version: 1, tasks: [] }), /export.*Import under Data/],
+    ];
+    for (const [body, reason] of cases) {
+      const { status, json } = await send(body);
+      expect([status, json.error]).toEqual([400, expect.stringMatching(reason)]);
+    }
+    expect(backup.listSnapshots()).toHaveLength(count);
+  });
+});
+
 describe("retention", () => {
   it("keeps a window of each kind instead of a flat total", () => {
+    backup.writeSnapshot("manual");
     for (let i = 0; i < 12; i++) backup.writeSnapshot("weekly");
     const weekly = backup.listSnapshots().filter((s) => s.kind === "weekly");
-    expect(weekly.length).toBeLessThanOrEqual(8);
+    expect(weekly).toHaveLength(8);
     // manual snapshots are not evicted by a run of weekly ones
     expect(backup.listSnapshots().some((s) => s.kind === "manual")).toBe(true);
+  });
+
+  it("keeps the files added last, however old the backups in them are", () => {
+    const made = (day: number) => JSON.stringify({ app: "DoneX", version: 2, createdAt: `2025-0${day}-01T00:00:00.000Z`, data: { tasks: [] } });
+    // The oldest comes last, as when someone goes back further and further.
+    const added = [5, 4, 3, 2].map((day, i) => {
+      const { name } = backup.addSnapshot(Buffer.from(made(day)));
+      fs.utimesSync(path.join(backup.backupDir(), name), i, i); // added a second after the one before
+      return name;
+    });
+    backup.pruneSnapshots();
+    const left = backup.listSnapshots().filter((s) => s.kind === "uploaded").map((s) => s.name);
+    expect(left.sort()).toEqual(added.slice(1).sort());
   });
 });
 
@@ -335,5 +430,62 @@ describe("snapshot names", () => {
 
     expect(snap.name).toMatch(/^donex-2026-10-25-210005-[0-9a-f]{4}-manual\.json\.gz$/);
     backup.deleteSnapshot(snap.name);
+  });
+});
+
+describe("what a restore must not undo", () => {
+  it("keeps what the AI has cost since, however often it runs", () => {
+    const spend = (inputTokens: number) =>
+      usageRepo.add({ provider: "openai", model: "m", feature: "triage", inputTokens, outputTokens: 0, dateLocal: "2026-12-01" });
+    const total = () => usageRepo.since("2026-01-01").reduce((n, r) => n + r.inputTokens, 0);
+    getDb().exec("DELETE FROM ai_usage");
+    spend(100);
+    const snap = backup.writeSnapshot("manual");
+    spend(5500);
+    backup.restoreSnapshot(snap.name, false);
+    backup.restoreSnapshot(snap.name, false);
+    expect(total()).toBe(5600);
+    // A new server has none, and gets the snapshot's.
+    getDb().exec("DELETE FROM ai_usage");
+    backup.restoreSnapshot(snap.name, false);
+    expect(total()).toBe(100);
+  });
+
+  it("keeps all-day tasks on their day when the time zone has changed since", () => {
+    settingsRepo.updateApp({ tz: "America/New_York" });
+    const task = tasksRepo.create({ title: "trash", dueAt: isoFromLocal("2026-12-24", "00:00", "America/New_York"), allDay: true });
+    const snap = backup.writeSnapshot("manual");
+    settingsRepo.updateApp({ tz: "America/Los_Angeles" });
+    backup.restoreSnapshot(snap.name, false);
+    expect(localDateKey(tasksRepo.get(task.id)!.dueAt!, "America/Los_Angeles")).toBe("2026-12-24");
+    // With its settings comes its own zone, and nothing needs moving.
+    backup.restoreSnapshot(snap.name, true);
+    expect(tasksRepo.get(task.id)!.dueAt).toBe(task.dueAt);
+  });
+});
+
+describe("listing", () => {
+  it("reads the front of each file only, and still finds a damaged one", () => {
+    const snap = backup.writeSnapshot("manual");
+    const full = path.join(backup.backupDir(), snap.name);
+    const good = fs.readFileSync(full);
+    const whole = JSON.parse(zlib.gunzipSync(good).toString("utf8")) as { data?: unknown };
+    delete whole.data;
+    const listed = () => backup.listSnapshots().find((s) => s.name === snap.name)!;
+    expect(listed()).toMatchObject({ createdAt: snap.createdAt, kind: "manual", counts: (whole as { counts: object }).counts });
+
+    const flipped = Buffer.from(good);
+    flipped[good.length >> 1] ^= 0xff;
+    for (const bad of [good.subarray(0, good.length - 40), flipped]) {
+      fs.writeFileSync(full, bad);
+      expect(listed().kind).toBe("unreadable");
+    }
+    // One whose data comes first still reads.
+    fs.writeFileSync(full, zlib.gzipSync(JSON.stringify({ data: {}, ...whole })));
+    expect(listed().kind).toBe("manual");
+    // Data that would not parse doesn't matter here: only the front is read.
+    fs.writeFileSync(full, zlib.gzipSync(`${JSON.stringify(whole).slice(0, -1)},"data":{oops`));
+    expect(listed().kind).toBe("manual");
+    fs.unlinkSync(full);
   });
 });

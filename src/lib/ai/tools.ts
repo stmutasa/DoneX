@@ -8,8 +8,17 @@ import {
   tasksRepo,
 } from "@/lib/db/repos";
 import { getDb } from "@/lib/db";
-import { anchorRule, describeRecurrence } from "@/lib/recurrence";
-import { addDaysToDateKey, clamp, isoFromLocal, localDateKey, newId, nowIso } from "@/lib/utils";
+import { describeRecurrence } from "@/lib/format";
+import { anchorRule, firstOccurrenceKey } from "@/lib/recurrence";
+import {
+  addDaysToDateKey,
+  clamp,
+  distanceLabel,
+  haversineKm,
+  isoFromLocal,
+  localDateKey,
+  newId,
+} from "@/lib/utils";
 import type { Priority, RecurrenceRule, Task } from "@/lib/types";
 import { asArray, asNumber, asRecord, asString } from "@/lib/ai/json";
 
@@ -29,7 +38,6 @@ export interface JsonSchema {
 
 export interface ToolContext {
   tz: string;
-  todayKey: string;
   /** client-reported position for this turn, when available */
   location?: { lat: number; lng: number } | null;
   /** ids of tasks complete_task ticked in this turn, so a repeat is ticked once */
@@ -90,12 +98,9 @@ function readTags(args: Record<string, unknown>): string[] | undefined {
     .filter(Boolean);
 }
 
-/**
- * UTC ISO for a local wall-clock moment. `isoFromLocal` goes through TZDate,
- * whose toISOString() emits an offset form ("…-04:00"); the DB stores UTC.
- */
-export function utcFromLocal(dateLocal: string, time: string, tz: string): string {
-  return new Date(isoFromLocal(dateLocal, time, tz)).toISOString();
+/** The first day a repeat lands on, today included, as an all-day due date. */
+function startOf(rule: RecurrenceRule, tz: string): string {
+  return isoFromLocal(firstOccurrenceKey(rule, localDateKey(new Date(), tz)), "00:00", tz);
 }
 
 /** Epoch millis, for comparing stored timestamps regardless of ISO form. */
@@ -105,20 +110,7 @@ export function instantOf(iso: string): number {
 
 /**
  * Models emit due dates in several shapes. Bare dates become all-day local
- * days; zone-less datetimes are read as wall-clock time in the user's tz.
- * Junk reads as "no due date" here; the tools use readDueInput, which keeps
- * junk apart from an explicit clear.
- */
-export function parseDueInput(
-  raw: unknown,
-  tz: string
-): { dueAt: string | null; allDay: boolean } | undefined {
-  const due = readDueInput(raw, tz);
-  return due === "invalid" ? { dueAt: null, allDay: false } : due;
-}
-
-/**
- * Like parseDueInput, but a value it cannot read comes back as "invalid".
+ * days, and a value this cannot read comes back as "invalid".
  * Only null, "" and "none" (or "null", "never") clear the date. The whole
  * string must be a date, or a date and time with an optional zone (Z, UTC,
  * GMT, ±HH[:MM], or the user's own zone name or abbreviation); anything after
@@ -148,7 +140,7 @@ export function readDueInput(
   const dateOnly = /^(\d{4}-\d{2}-\d{2})$/.exec(value);
   if (dateOnly) {
     if (!isCalendarDate(dateOnly[1])) return "invalid";
-    return { dueAt: utcFromLocal(dateOnly[1], "00:00", tz), allDay: true };
+    return { dueAt: isoFromLocal(dateOnly[1], "00:00", tz), allDay: true };
   }
 
   const m =
@@ -168,7 +160,7 @@ export function readDueInput(
   if (hour > 23 || minute > 59 || second > 59) return "invalid";
   const zone = m[7];
   if (!zone) {
-    const dueAt = utcFromLocal(m[1], `${hour}:${minute}`, tz);
+    const dueAt = isoFromLocal(m[1], `${hour}:${minute}`, tz);
     if (abbr && zoneAbbreviation(dueAt, tz) !== abbr) return "invalid";
     return { dueAt, allDay: false };
   }
@@ -211,7 +203,7 @@ function resolveDue(
   if (!allDay || due.allDay || !due.dueAt) return { dueAt: due.dueAt, allDay };
   const literal = typeof args.dueAt === "string" ? /^\d{4}-\d{2}-\d{2}/.exec(args.dueAt.trim())?.[0] : undefined;
   const key = literal && due.dueAt.endsWith("T00:00:00.000Z") ? literal : localDateKey(due.dueAt, tz);
-  return { dueAt: utcFromLocal(key, "00:00", tz), allDay };
+  return { dueAt: isoFromLocal(key, "00:00", tz), allDay };
 }
 
 const DUE_FORMAT_ERROR =
@@ -339,11 +331,6 @@ const TASK_FIELDS: Record<string, JsonSchema> = {
   priority: { type: "integer", description: "0 none, 1 low, 2 medium, 3 high", minimum: 0, maximum: 3 },
   projectName: { type: "string", description: "Project name; created when it does not exist" },
   tags: { type: "array", description: "Plain tag words, no # prefix", items: { type: "string" } },
-  locationQuery: {
-    type: "string",
-    description:
-      "Real-world place to attach (searched on Google Places), e.g. \"CVS on Main St\". Only when the user names a physical place for the errand.",
-  },
   recurrence: {
     type: "object",
     description: "Repeat rule; omit for one-off tasks",
@@ -374,7 +361,14 @@ export const TOOLS: ToolSpec[] = [
       "Create a task. Use for anything the user wants to do or be reminded about. Resolve relative dates against today in the user's timezone.",
     parameters: {
       type: "object",
-      properties: TASK_FIELDS,
+      properties: {
+        ...TASK_FIELDS,
+        locationQuery: {
+          type: "string",
+          description:
+            "Real-world place to attach (searched on Google Places), e.g. \"CVS on Main St\". Only when the user names a physical place for the errand.",
+        },
+      },
       required: ["title"],
     },
     mutating: true,
@@ -396,8 +390,12 @@ export const TOOLS: ToolSpec[] = [
           payload: { error: `${DUE_FORMAT_ERROR} The task was not created.` },
         };
       }
-      const when = due ? resolveDue(args, due, ctx.tz) : { dueAt: null, allDay: readBoolean(args, "allDay") ?? false };
       const recurrence = parseRecurrence(args.recurrence) ?? null;
+      let when = due ? resolveDue(args, due, ctx.tz) : { dueAt: null, allDay: readBoolean(args, "allDay") ?? false };
+      // A repeat with no date would never come round, so it starts on its first day.
+      if (recurrence && !when.dueAt) {
+        when = { dueAt: startOf(recurrence, ctx.tz), allDay: true };
+      }
 
       // Best-effort place resolution — a failed lookup never blocks the task.
       let location: Task["location"] = null;
@@ -512,6 +510,11 @@ export const TOOLS: ToolSpec[] = [
       if (tags !== undefined) patch.tags = tags;
       const recurrence = parseRecurrence(args.recurrence);
       if (recurrence !== undefined) patch.recurrence = recurrence;
+      // A repeat with no date would never come round, so it starts on its first day.
+      if (recurrence && !("dueAt" in patch ? patch.dueAt : existing.dueAt)) {
+        patch.dueAt = startOf(recurrence, ctx.tz);
+        patch.allDay = true;
+      }
       if ("recurrence" in patch || "dueAt" in patch) {
         // Pin the anchor day so a short month never shifts later repeats.
         let rule = "recurrence" in patch ? patch.recurrence : existing.recurrence;
@@ -985,7 +988,6 @@ export const TOOLS: ToolSpec[] = [
           },
         };
       }
-      const { haversineKm, distanceLabel } = await import("@/lib/utils");
       const errands = located
         .map((t) => ({ task: t, km: haversineKm(here, t.location!) }))
         .sort((a, b) => a.km - b.km)
@@ -1111,7 +1113,7 @@ export function toolContext(
   tz: string,
   location?: { lat: number; lng: number } | null,
 ): ToolContext {
-  return { tz, todayKey: localDateKey(new Date(), tz), location: location ?? null, completed: new Set() };
+  return { tz, location: location ?? null, completed: new Set() };
 }
 
 /** Falls back to the most recent client-reported position (< 2h old). */

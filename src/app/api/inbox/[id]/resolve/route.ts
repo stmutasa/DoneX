@@ -1,48 +1,17 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
-import { feedbackRepo, inboxRepo, notesRepo, tasksRepo } from "@/lib/db/repos";
+import { feedbackRepo, inboxRepo, notesRepo, projectsRepo, settingsRepo, tasksRepo } from "@/lib/db/repos";
+import { liveSuggestion, plainTask } from "@/lib/inboxNotes";
+import { taskFields } from "@/lib/schemas";
 import type { TaskDraft } from "@/lib/types";
 import { newId } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
-// Same shape as /api/tasks, so a place picked in the inbox editor is kept.
-const locationSchema = z
-  .object({
-    name: z.string().min(1).max(200),
-    address: z.string().max(400),
-    lat: z.number().min(-90).max(90),
-    lng: z.number().min(-180).max(180),
-  })
-  .nullable()
-  .optional();
-
-const taskDraftSchema = z.object({
-  title: z.string(),
-  notes: z.string().optional(),
-  priority: z.union([z.literal(0), z.literal(1), z.literal(2), z.literal(3)]).optional(),
-  dueAt: z.string().nullable().optional(),
-  dueKind: z.enum(["on", "by"]).optional(),
-  allDay: z.boolean().optional(),
-  projectId: z.string().nullable().optional(),
-  tags: z.array(z.string()).optional(),
-  parentId: z.string().nullable().optional(),
-  recurrence: z
-    .object({
-      freq: z.enum(["daily", "weekly", "monthly", "yearly"]),
-      interval: z.number().int().positive().optional(),
-      byWeekday: z.array(z.number().int().min(0).max(6)).optional(),
-      byMonthDay: z.number().int().min(1).max(31).optional(),
-    })
-    .nullable()
-    .optional(),
-  location: locationSchema,
-});
-
 const bodySchema = z.object({
   action: z.enum(["task", "note", "dismiss"]),
-  task: taskDraftSchema.optional(),
+  task: z.object({ title: z.string(), ...taskFields }).optional(),
   note: z.object({ title: z.string().optional(), content: z.string().optional() }).optional(),
   /** dismiss only: the user's "dismiss because…" — becomes a triage lesson */
   reason: z.string().max(240).optional(),
@@ -73,10 +42,13 @@ export async function POST(req: NextRequest, { params }: { params: Promise<{ id:
   }
 
   if (body.action === "task") {
-    const draft: TaskDraft = body.task ?? item.suggestion?.task ?? { title: item.content.slice(0, 120) };
+    const { tz } = settingsRepo.getApp();
+    const draft: TaskDraft = body.task ?? liveSuggestion(item, tz)?.task ?? plainTask(item, tz);
     if (!draft.title.trim()) {
       return NextResponse.json({ error: "Title is required" }, { status: 400 });
     }
+    // The project it was meant for may have been deleted while it waited.
+    if (draft.projectId && !projectsRepo.get(draft.projectId)) draft.projectId = null;
     const task = tasksRepo.create(draft);
     inboxRepo.resolve(id, "resolved", task.id);
     return NextResponse.json({ ok: true, taskId: task.id });

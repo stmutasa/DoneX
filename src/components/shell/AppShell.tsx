@@ -5,14 +5,14 @@ import type { ReactNode } from "react";
 import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import useSWR from "swr";
-import { motion } from "framer-motion";
 import { fetcher, keys } from "@/lib/api";
 import { setDisplayTimeZone } from "@/lib/format";
+import { loadParser } from "@/lib/offline";
 import { usePushDevice } from "@/lib/pushClient";
-import type { FeatureSettings, InboxItem, StatsSummary } from "@/lib/types";
+import type { FeatureSettings, Me, StatsSummary } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/Button";
-import { CountBadge } from "@/components/ui/Misc";
+import { CountBadge, SkeletonRows } from "@/components/ui/Misc";
 import { Sheet } from "@/components/ui/Sheet";
 import { Segmented } from "@/components/ui/Segmented";
 import { useToast } from "@/components/ui/Toast";
@@ -37,9 +37,19 @@ import {
   visibleItems,
 } from "./nav";
 import { OfflineBanner } from "./OfflineBanner";
+import { Page } from "./Page";
 import { setInstallPromptOwner } from "@/hooks/useInstallPrompt";
 import { useTheme } from "./ThemeProvider";
 import { useSignOut } from "./useSignOut";
+
+/**
+ * The page, in a component of its own. While the app starts, React waits here
+ * for the page's scripts; waiting directly inside <main> it can lose its place
+ * and draw the whole page a second time.
+ */
+function PageSlot({ children }: { children: ReactNode }) {
+  return children;
+}
 
 export function AppShell({ children }: { children: ReactNode }) {
   const pathname = usePathname();
@@ -48,19 +58,16 @@ export function AppShell({ children }: { children: ReactNode }) {
   const [moreOpen, setMoreOpen] = useState(false);
   const [quickOpen, setQuickOpen] = useState(false);
 
-  const { data: me } = useSWR<{
-    role: "owner" | "partner";
-    features?: FeatureSettings;
-    tz?: string;
-    pinCollision?: boolean;
-  }>(keys.me(), fetcher);
+  // The page brings the answer along (Providers), so the first paint is already
+  // the right person's app; asking again here keeps it current.
+  const { data: me } = useSWR<Me>(keys.me(), fetcher);
   // All-day dates are stored at midnight in the app's zone. Set it here, during
-  // render, so the pages rendered below already read their dates in it.
-  if (me?.tz) setDisplayTimeZone(me.tz);
+  // render, so the pages rendered below already read their dates in it. Not on
+  // the server, where the setting would outlive this render.
+  if (me?.tz && typeof window !== "undefined") setDisplayTimeZone(me.tz);
   const partner = me?.role === "partner";
-  const features = me?.features;
-  // Owner-only fetches wait until the role is actually known.
   const owner = me?.role === "owner";
+  const features = me?.features;
   // Only the owner has an in-app Install button (Settings → Appearance), so
   // only the owner's session holds back the browser's own install prompt.
   useEffect(() => {
@@ -71,12 +78,16 @@ export function AppShell({ children }: { children: ReactNode }) {
   // server sends it what belongs to whoever is signed in here now.
   const push = usePushDevice(!!me?.role);
 
-  const { data: inbox } = useSWR<{ items: InboxItem[]; newCount: number }>(
-    owner ? keys.inbox("new") : null,
-    fetcher,
-    { refreshInterval: 180_000 },
-  );
-  const { data: stats } = useSWR<StatsSummary>(owner ? keys.stats() : null, fetcher);
+  // Ahead of its first use, which may be offline.
+  useEffect(() => {
+    const later = window.setTimeout(() => void loadParser().catch(() => undefined), 5_000);
+    return () => window.clearTimeout(later);
+  }, []);
+
+  // The streak and the inbox badge; mail can land while the app sits open.
+  const { data: stats } = useSWR<StatsSummary>(owner ? keys.stats() : null, fetcher, {
+    refreshInterval: 180_000,
+  });
 
   // A partner session lives on the joint tab; everything else redirects there.
   useEffect(() => {
@@ -89,7 +100,7 @@ export function AppShell({ children }: { children: ReactNode }) {
     if (isDisabledPath(pathname, features)) router.replace("/today");
   }, [features, pathname, router]);
 
-  const newCount = inbox?.newCount ?? 0;
+  const newCount = stats?.inboxNew ?? 0;
   const streak = stats?.streakDays ?? 0;
   // Quick add writes to your own list, so it stays out of the way where that
   // would be misread — Ours has its own add box for the shared list.
@@ -117,23 +128,35 @@ export function AppShell({ children }: { children: ReactNode }) {
   const signOut = useSignOut();
 
   if (partner) {
-    // Settings is the owner's, so the partner turns pings on from her bar.
+    // Settings is the owner's, so the partner turns pings on from their bar.
     const enablePush =
-      push.supported && !push.subscribed
+      push.known && !push.subscribed
         ? async () => {
             try {
               await push.enable();
-              toast.success("Notifications on for this device");
+              toast.success("Alerts are on for this device");
             } catch (err) {
-              toast.error(err instanceof Error ? err.message : "Could not turn on notifications");
+              toast.error(err instanceof Error ? err.message : "Could not turn on alerts");
             }
           }
         : undefined;
     return (
       <div className="min-h-dvh bg-bg">
+        {/* On an iPhone's home screen the page runs under the clock, which is
+            white there whatever the theme: keep that strip clear and dark. */}
+        <div aria-hidden className="pt-safe sticky top-0 z-30 bg-[#0b0e13]" />
         <OfflineBanner />
         <PartnerTopBar onSignOut={signOut} onEnablePush={enablePush} pushWorking={push.working} />
-        <main className="pb-24 lg:pb-0">{children}</main>
+        <main className="pb-24 lg:pb-0">
+          {/* Any other page is the owner's: don't load it just to leave it. */}
+          {pathname.startsWith("/joint") ? (
+            <PageSlot>{children}</PageSlot>
+          ) : (
+            <Page>
+              <SkeletonRows rows={5} />
+            </Page>
+          )}
+        </main>
         <PartnerBar onSignOut={signOut} onEnablePush={enablePush} pushWorking={push.working} />
       </div>
     );
@@ -159,7 +182,9 @@ export function AppShell({ children }: { children: ReactNode }) {
         onSignOut={signOut}
       />
 
-      <main className="lg:pl-[248px]">{children}</main>
+      <main className="lg:pl-[248px]">
+        <PageSlot>{children}</PageSlot>
+      </main>
 
       <MobileTabBar
         pathname={pathname}
@@ -184,7 +209,6 @@ export function AppShell({ children }: { children: ReactNode }) {
         onClose={() => setMoreOpen(false)}
         pathname={pathname}
         features={features}
-        newCount={newCount}
       />
       <QuickAddSheet open={quickOpen} onClose={() => setQuickOpen(false)} />
     </div>
@@ -231,17 +255,14 @@ function DesktopSidebar({
             <Link
               key={href}
               href={href}
+              prefetch
               className={cn(
                 "relative flex min-h-[44px] items-center gap-3 rounded-2xl px-3 text-[15px] transition-colors",
                 active ? "bg-accent-soft font-medium text-accent" : "text-muted hover:bg-sunken hover:text-ink",
               )}
             >
               {active ? (
-                <motion.span
-                  layoutId="sidebar-active"
-                  className="absolute left-0 h-6 w-[3px] rounded-full bg-sunrise"
-                  transition={{ type: "spring", stiffness: 500, damping: 40 }}
-                />
+                <span className="absolute left-0 h-6 w-[3px] animate-fade-in rounded-full bg-sunrise" />
               ) : null}
               <Icon className="h-[19px] w-[19px]" />
               <span className="flex-1">{label}</span>
@@ -263,8 +284,7 @@ function DesktopSidebar({
         </Link>
       ) : null}
 
-      {/* Theme and sign-out live in the phone's More sheet; on a desktop the
-          sidebar is where you'd go looking for them. */}
+      {/* On a desktop the sidebar is where you'd go looking for these. */}
       <div className="mt-3 flex items-center gap-1 border-t border-stroke pt-3">
         <ThemeCycleButton theme={theme} setTheme={setTheme} />
         <span className="flex-1" />
@@ -293,10 +313,25 @@ function MobileTabBar({
   inboxBadge: number;
 }) {
   const moreActive = visibleItems(MORE_ITEMS, features).some((i) => isActive(pathname, i.href));
+  const tab = TAB_ITEMS.findIndex((i) => isActive(pathname, i.href));
+  const at = tab < 0 && moreActive ? TAB_ITEMS.length : tab;
 
   return (
-    <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-stroke bg-elev/92 backdrop-blur-xl lg:hidden">
-      <div className="mx-auto flex max-w-md items-stretch justify-around px-1 pb-safe">
+    <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-stroke bg-elev/95 backdrop-blur-xl lg:hidden">
+      <div className="relative mx-auto flex max-w-md items-stretch px-1 pb-safe">
+        {at >= 0 ? (
+          // As wide as one tab, so moving it by its own width lands on the next.
+          <span
+            aria-hidden="true"
+            className="absolute left-1 top-0 flex justify-center transition-transform duration-300 ease-out"
+            style={{
+              width: `calc((100% - 8px) / ${TAB_ITEMS.length + 1})`,
+              transform: `translateX(${at * 100}%)`,
+            }}
+          >
+            <span className="h-[3px] w-8 rounded-full bg-sunrise" />
+          </span>
+        ) : null}
         {TAB_ITEMS.map((item) => (
           <Tab
             key={item.href}
@@ -311,17 +346,10 @@ function MobileTabBar({
           onClick={onMore}
           aria-label="More"
           className={cn(
-            "relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-1 pt-2 text-[10.5px] font-medium transition-colors",
+            "flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-1 pt-2 text-[10.5px] font-medium transition-colors",
             moreActive ? "text-accent" : "text-faint",
           )}
         >
-          {moreActive ? (
-            <motion.span
-              layoutId="tab-active"
-              className="absolute top-0 h-[3px] w-8 rounded-full bg-sunrise"
-              transition={{ type: "spring", stiffness: 500, damping: 40 }}
-            />
-          ) : null}
           <IconMore className="h-[21px] w-[21px]" />
           More
         </button>
@@ -344,18 +372,13 @@ function Tab({
   return (
     <Link
       href={item.href}
+      // The whole page, so the first tap needs no trip to the server.
+      prefetch
       className={cn(
-        "relative flex min-h-[56px] flex-1 flex-col items-center justify-center gap-1 pt-2 text-[10.5px] font-medium transition-colors",
+        "flex min-h-[56px] min-w-0 flex-1 flex-col items-center justify-center gap-1 pt-2 text-[10.5px] font-medium transition-colors",
         active ? "text-accent" : "text-faint",
       )}
     >
-      {active ? (
-        <motion.span
-          layoutId="tab-active"
-          className="absolute top-0 h-[3px] w-8 rounded-full bg-sunrise"
-          transition={{ type: "spring", stiffness: 500, damping: 40 }}
-        />
-      ) : null}
       <span className="relative">
         <Icon className="h-[21px] w-[21px]" />
         {badge > 0 ? (
@@ -374,13 +397,11 @@ function MoreSheet({
   onClose,
   pathname,
   features,
-  newCount,
 }: {
   open: boolean;
   onClose: () => void;
   pathname: string;
   features?: FeatureSettings;
-  newCount: number;
 }) {
   const { theme, setTheme } = useTheme();
   return (
@@ -390,6 +411,7 @@ function MoreSheet({
           <Link
             key={href}
             href={href}
+            prefetch
             onClick={onClose}
             className={cn(
               "flex min-h-[52px] items-center gap-3 rounded-2xl px-3 text-[15px] transition-colors",
@@ -398,7 +420,6 @@ function MoreSheet({
           >
             <Icon className="h-5 w-5" />
             <span className="flex-1">{label}</span>
-            {href === "/inbox" ? <CountBadge count={newCount} /> : null}
           </Link>
         ))}
         {features?.walkMode ? (
@@ -440,7 +461,7 @@ function PartnerBar({
   pushWorking,
 }: {
   onSignOut: () => void;
-  /** Set while this device could, but doesn't yet, get notifications. */
+  /** Set while this device gets no alerts, also where it can't: a tap then says why. */
   onEnablePush?: () => void;
   pushWorking: boolean;
 }) {
@@ -448,11 +469,11 @@ function PartnerBar({
   const { resolved, setTheme } = useTheme();
   const next = resolved === "dark" ? "light" : "dark";
   return (
-    <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-stroke bg-elev/92 backdrop-blur-xl lg:hidden">
+    <nav className="fixed inset-x-0 bottom-0 z-40 border-t border-stroke bg-elev/95 backdrop-blur-xl lg:hidden">
       <div className="mx-auto flex max-w-md items-center justify-between px-6 py-2.5 pb-safe">
         <span className="text-[13px] font-semibold tracking-tight text-ink">
           Done<span className="text-sunrise">X</span>
-          <span className="ml-2 font-normal text-muted">shared list</span>
+          {onEnablePush ? null : <span className="ml-2 font-normal text-muted">shared list</span>}
         </span>
         <div className="flex items-center gap-1">
           {onEnablePush ? (
@@ -460,11 +481,10 @@ function PartnerBar({
               type="button"
               onClick={onEnablePush}
               disabled={pushWorking}
-              aria-label="Turn on notifications"
-              title="Turn on notifications"
-              className="grid h-10 w-10 place-items-center rounded-full text-muted transition-colors hover:text-ink disabled:opacity-50"
+              className="flex min-h-[40px] items-center gap-1.5 rounded-full px-2 text-[13px] font-medium text-muted transition-colors hover:text-ink disabled:opacity-50"
             >
               <IconBell className="h-5 w-5" />
+              Turn on alerts
             </button>
           ) : null}
           <button
@@ -525,7 +545,7 @@ function PartnerTopBar({
 }) {
   const { theme, setTheme } = useTheme();
   return (
-    <header className="sticky top-0 z-30 hidden border-b border-stroke bg-elev/92 backdrop-blur-xl lg:block">
+    <header className="sticky top-0 z-30 hidden border-b border-stroke bg-elev/95 backdrop-blur-xl lg:block">
       <div className="mx-auto flex h-16 w-full max-w-6xl items-center gap-3 px-6">
         <Wordmark className="text-[19px]" />
         <span className="text-[14px] text-muted">shared list</span>
@@ -538,7 +558,7 @@ function PartnerTopBar({
             className="flex min-h-[36px] items-center gap-2 rounded-xl px-2.5 text-[13px] text-muted transition-colors hover:bg-sunken hover:text-ink disabled:opacity-50"
           >
             <IconBell className="h-4 w-4" />
-            Turn on notifications
+            Turn on alerts
           </button>
         ) : null}
         <ThemeCycleButton theme={theme} setTheme={setTheme} />

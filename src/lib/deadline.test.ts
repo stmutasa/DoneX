@@ -4,7 +4,6 @@ import {
   deadlineLabel,
   diffDayKeys,
   effectivePriority,
-  isEscalated,
   isUrgent,
 } from "@/lib/deadline";
 import { isoFromLocal } from "@/lib/utils";
@@ -56,12 +55,6 @@ describe("effectivePriority", () => {
       effectivePriority({ priority: 1, dueAt: dueOn("2026-08-13"), dueKind: "on" }, TZ, NOW),
     ).toBe(1);
     expect(effectivePriority({ priority: 2, dueAt: null, dueKind: "by" }, TZ, NOW)).toBe(2);
-  });
-
-  it("reports escalation only when the boost is active", () => {
-    expect(isEscalated(byTask("2026-08-13", 0), TZ, NOW)).toBe(true);
-    expect(isEscalated(byTask("2026-08-20", 0), TZ, NOW)).toBe(false);
-    expect(isEscalated(byTask("2026-08-13", 3), TZ, NOW)).toBe(false); // already P1
   });
 });
 

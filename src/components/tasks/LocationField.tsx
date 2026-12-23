@@ -1,19 +1,32 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { useState } from "react";
 import Link from "next/link";
-import { AnimatePresence, motion } from "framer-motion";
 import { ApiError, placesApi } from "@/lib/api";
 import type { PlaceResult, TaskLocation } from "@/lib/types";
 import { Button, IconButton } from "@/components/ui/Button";
 import { Input } from "@/components/ui/Field";
+import { Presence } from "@/components/ui/Presence";
 import { IconMapPin, IconSearch, IconX } from "@/components/ui/icons";
 
 type Coords = { lat: number; lng: number };
 
 /** Shared across editor mounts so opening a task twice never re-prompts. */
-let sharedNear: Coords | null = null;
+let near: Coords | null = null;
 let nearAsked = false;
+
+/** Best-effort bias only — a denied or slow fix just means an unbiased search. */
+function askNear() {
+  if (nearAsked || !navigator.geolocation) return;
+  nearAsked = true;
+  navigator.geolocation.getCurrentPosition(
+    (pos) => {
+      near = { lat: pos.coords.latitude, lng: pos.coords.longitude };
+    },
+    () => {},
+    { timeout: 3000, maximumAge: 300_000 },
+  );
+}
 
 export function LocationField({
   value,
@@ -27,21 +40,6 @@ export function LocationField({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [needsKey, setNeedsKey] = useState(false);
-  const nearRef = useRef<Coords | null>(sharedNear);
-
-  // Best-effort bias only — a denied or slow fix just means an unbiased search.
-  useEffect(() => {
-    if (value || nearAsked || typeof navigator === "undefined" || !navigator.geolocation) return;
-    nearAsked = true;
-    navigator.geolocation.getCurrentPosition(
-      (pos) => {
-        sharedNear = { lat: pos.coords.latitude, lng: pos.coords.longitude };
-        nearRef.current = sharedNear;
-      },
-      () => {},
-      { timeout: 3000, maximumAge: 300_000 },
-    );
-  }, [value]);
 
   const search = async () => {
     const term = q.trim();
@@ -50,7 +48,7 @@ export function LocationField({
     setError(null);
     setNeedsKey(false);
     try {
-      const { places } = await placesApi.search(term, nearRef.current ?? sharedNear);
+      const { places } = await placesApi.search(term, near);
       setResults(places);
     } catch (err) {
       setResults(null);
@@ -97,6 +95,7 @@ export function LocationField({
           value={q}
           placeholder="Search for a place…"
           enterKeyHint="search"
+          onFocus={askNear}
           onChange={(e) => setQ(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === "Enter") {
@@ -127,14 +126,9 @@ export function LocationField({
         <p className="mt-1.5 px-1 text-[12.5px] leading-relaxed text-danger">{error}</p>
       ) : null}
 
-      <AnimatePresence initial={false}>
+      <Presence>
         {results ? (
-          <motion.div
-            initial={{ opacity: 0, y: -4 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0 }}
-            className="mt-2 overflow-hidden rounded-2xl border border-stroke bg-sunken"
-          >
+          <div className="mt-2 overflow-hidden rounded-2xl border border-stroke bg-sunken [--arrive-from:-4px]">
             {results.length ? (
               <ul className="divide-y divide-stroke">
                 {results.map((place) => (
@@ -162,9 +156,9 @@ export function LocationField({
             ) : (
               <p className="px-3 py-3 text-[13px] text-muted">No places matched “{q.trim()}”.</p>
             )}
-          </motion.div>
+          </div>
         ) : null}
-      </AnimatePresence>
+      </Presence>
     </div>
   );
 }

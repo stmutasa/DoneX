@@ -9,7 +9,6 @@ import { ownerTrips } from "@/lib/jointFeeds";
 import {
   PACKING_NOTICE_DAYS,
   activeTrip,
-  packingList,
   upcomingTrip,
   zoneOffsetMinutes,
 } from "@/lib/trips";
@@ -23,7 +22,7 @@ export async function GET() {
 
   const settings = settingsRepo.getApp();
   const now = new Date();
-  const { trips, warning } = await ownerTrips(settings, now);
+  const { trips } = await ownerTrips(settings, now);
   const active = activeTrip(trips, now);
   const upcoming = upcomingTrip(trips, PACKING_NOTICE_DAYS, now);
 
@@ -47,8 +46,6 @@ export async function GET() {
   return NextResponse.json({
     active,
     upcoming,
-    upcomingPacking: upcoming ? packingList(upcoming) : [],
-    calendarWarning: warning,
     // Home is the account's zone, not wherever the phone's clock has moved to.
     homeOffsetMinutes: zoneOffsetMinutes(settings.tz, now),
   });

@@ -14,6 +14,13 @@ import { localDateKey, newId } from "@/lib/utils";
 
 export const dynamic = "force-dynamic";
 
+/** When the trip a list was last made for ends. */
+const kvPackedUntil = (noteId: string) => `packing.until.${noteId}`;
+/** The line that states the trip's length, so it can't carry over to the next one. */
+const CLOTHES = /^clothes for \d+ /i;
+/** Legs closer together than this are one trip (lib/trips.ts), so a gap this short is the same trip moved. */
+const SAME_TRIP_MS = 36 * 3_600_000;
+
 /** `start` names the trip the card is showing; without it, the card's own pick. */
 const BodySchema = z.object({ start: z.string().max(64).optional() });
 
@@ -46,12 +53,28 @@ export async function POST(req: NextRequest) {
   // Adding to an existing list beats making a second one with the same name.
   const existing = notesRepo.findByTitle(title);
   if (existing) {
-    const have = new Set(existing.items.map((i) => i.text.toLowerCase()));
+    // Last month's trip to the same city left this list ticked: the next one
+    // starts unticked. The same trip, moved or asked about twice, keeps its
+    // ticks. A list from before the trip's end was stored counts as an older
+    // trip's when it is all ticked and was last touched before this one showed.
+    const packedUntil = Date.parse(settingsRepo.getKV(kvPackedUntil(existing.id)) ?? "");
+    const starts = Date.parse(trip.start);
+    const again = packedUntil
+      ? packedUntil < now.getTime() && starts - packedUntil > SAME_TRIP_MS
+      : existing.items.length > 0 &&
+        existing.items.every((i) => i.done) &&
+        Date.parse(existing.updatedAt) < starts - (PACKING_NOTICE_DAYS + 1) * 86_400_000;
+    const kept = again
+      ? existing.items.filter((i) => !CLOTHES.test(i.text)).map((i) => ({ ...i, done: false }))
+      : existing.items;
+    const have = new Set(kept.map((i) => i.text.toLowerCase()));
     const additions = items.filter((i) => !have.has(i.text.toLowerCase()));
-    const note = notesRepo.update(existing.id, { items: [...existing.items, ...additions] });
-    return NextResponse.json({ ok: true, noteId: existing.id, added: additions.length, note });
+    const note = notesRepo.update(existing.id, { items: [...kept, ...additions] });
+    settingsRepo.setKV(kvPackedUntil(existing.id), trip.end);
+    return NextResponse.json({ ok: true, noteId: existing.id, added: additions.length, again, note });
   }
 
   const note = notesRepo.create({ title, kind: "checklist", items, pinned: true });
+  settingsRepo.setKV(kvPackedUntil(note.id), trip.end);
   return NextResponse.json({ ok: true, noteId: note.id, added: items.length, note });
 }

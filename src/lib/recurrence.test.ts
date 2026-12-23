@@ -4,7 +4,8 @@ import type { RecurrenceRule } from "@/lib/types";
 // The server runs in UTC, and the every-N-weeks bug only shows when the
 // process zone differs from the user's, so pin it before loading the code.
 process.env.TZ = "UTC";
-const { anchorRule, describeRecurrence, nextOccurrence } = await import("@/lib/recurrence");
+const { describeRecurrence } = await import("@/lib/format");
+const { anchorRule, firstOccurrenceKey, nextOccurrence } = await import("@/lib/recurrence");
 const { isoFromLocal, localDateKey, localTimeKey } = await import("@/lib/utils");
 
 const TZ = "America/New_York";
@@ -12,6 +13,12 @@ const TZ = "America/New_York";
 function iso(dateLocal: string, time: string): string {
   return isoFromLocal(dateLocal, time, TZ);
 }
+
+it("never counts past the last date there is", () => {
+  const from = new Date("2026-01-15T14:00:00Z");
+  for (const freq of ["daily", "weekly", "monthly", "yearly"] as const)
+    expect(nextOccurrence({ freq, interval: 99_999_999 }, from, TZ).getTime()).toBeGreaterThan(from.getTime());
+});
 
 describe("quarterly repeats", () => {
   it("lands three months on, keeping the day", () => {
@@ -23,7 +30,7 @@ describe("quarterly repeats", () => {
   it("is described as quarterly rather than 'every 3 months'", () => {
     expect(describeRecurrence({ freq: "monthly", interval: 3 })).toBe("Quarterly");
     expect(describeRecurrence({ freq: "monthly", interval: 3, byMonthDay: 15 })).toBe(
-      "Quarterly on day 15",
+      "Quarterly on the 15th",
     );
     expect(describeRecurrence({ freq: "monthly", interval: 4 })).toBe("Every 4 months");
   });
@@ -221,8 +228,8 @@ describe("every-N-weeks rules count weeks in the user's zone", () => {
 });
 
 describe("describeRecurrence", () => {
-  it("describes null as empty", () => {
-    expect(describeRecurrence(null)).toBe("");
+  it("says when there is no repeat", () => {
+    expect(describeRecurrence(null)).toBe("Doesn’t repeat");
   });
 
   it("describes daily rules", () => {
@@ -236,11 +243,39 @@ describe("describeRecurrence", () => {
   });
 
   it("describes monthly rules", () => {
-    expect(describeRecurrence({ freq: "monthly", byMonthDay: 1 })).toBe("Every month on day 1");
+    expect(describeRecurrence({ freq: "monthly", byMonthDay: 1 })).toBe("Every month on the 1st");
     expect(describeRecurrence({ freq: "monthly" })).toBe("Every month");
   });
 
   it("describes yearly rules", () => {
     expect(describeRecurrence({ freq: "yearly" })).toBe("Every year");
+  });
+});
+
+describe("firstOccurrenceKey", () => {
+  // 2026-10-27 is a Tuesday.
+  const today = "2026-10-27";
+
+  it("daily and yearly start today", () => {
+    expect(firstOccurrenceKey({ freq: "daily" }, today)).toBe(today);
+    expect(firstOccurrenceKey({ freq: "yearly" }, today)).toBe(today);
+  });
+
+  it("weekly starts on the next chosen weekday", () => {
+    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [2] }, today)).toBe(today);
+    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [1] }, today)).toBe("2026-11-02");
+    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [1, 4] }, today)).toBe("2026-10-29");
+    expect(firstOccurrenceKey({ freq: "weekly", byWeekday: [] }, today)).toBe(today);
+  });
+
+  it("monthly starts on the next matching day, clamped to the month", () => {
+    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 27 }, today)).toBe(today);
+    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 30 }, today)).toBe("2026-10-30");
+    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 15 }, today)).toBe("2026-11-15");
+    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 31 }, "2026-11-05")).toBe("2026-11-30");
+    expect(firstOccurrenceKey({ freq: "monthly", byMonthDay: 10 }, "2026-12-20")).toBe("2027-01-10");
+    expect(firstOccurrenceKey({ freq: "monthly", interval: 3, byMonthDay: 1 }, today)).toBe(
+      "2026-11-01",
+    );
   });
 });

@@ -2,9 +2,10 @@
 
 import { useState } from "react";
 import type { ReactNode } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import type { Project, Task } from "@/lib/types";
+import { useNow } from "@/hooks/useNow";
 import { cn } from "@/lib/utils";
+import { Presence } from "@/components/ui/Presence";
 import { IconChevronDown } from "@/components/ui/icons";
 import { TaskItem } from "./TaskItem";
 
@@ -24,19 +25,14 @@ export function TaskList({
   attribution?: { owner: string; partner: string; colors?: { owner?: string; partner?: string } };
   className?: string;
 }) {
+  // The rows say "Tomorrow" and "Overdue" as of when they are drawn.
+  useNow();
   const byId = new Map(projects.map((p) => [p.id, p]));
   return (
-    <ul className={cn("space-y-2 lg:space-y-1.5", className)}>
-      <AnimatePresence initial={false} mode="popLayout">
+    <ul className={cn("-mt-2 flow-root lg:-mt-1.5", className)}>
+      <Presence>
         {tasks.map((task) => (
-          <motion.li
-            key={task.id}
-            layout
-            initial={{ opacity: 0, y: 8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, scale: 0.97, transition: { duration: 0.15 } }}
-            transition={{ type: "spring", stiffness: 460, damping: 40 }}
-          >
+          <li key={task.id} className="leaves-row mt-2 lg:mt-1.5">
             <TaskItem
               task={task}
               project={task.projectId ? byId.get(task.projectId) : undefined}
@@ -44,9 +40,9 @@ export function TaskList({
               showProject={showProject}
               attribution={attribution}
             />
-          </motion.li>
+          </li>
         ))}
-      </AnimatePresence>
+      </Presence>
     </ul>
   );
 }
@@ -110,19 +106,13 @@ export function TaskGroup({
         <span className="flex-1" />
         {action}
       </Heading>
-      <AnimatePresence initial={false}>
+      <Presence>
         {!collapsed ? (
-          <motion.div
-            initial={{ opacity: 0, height: 0 }}
-            animate={{ opacity: 1, height: "auto" }}
-            exit={{ opacity: 0, height: 0 }}
-            transition={{ duration: 0.22, ease: [0.22, 1, 0.36, 1] }}
-            className="overflow-hidden"
-          >
-            {children}
-          </motion.div>
+          <div className="folds">
+            <div className="min-w-0">{children}</div>
+          </div>
         ) : null}
-      </AnimatePresence>
+      </Presence>
     </section>
   );
 }

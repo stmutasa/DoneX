@@ -1,10 +1,10 @@
 "use client";
 
 import { useRef, useState } from "react";
-import { motion } from "framer-motion";
 import type { InboxItem, InboxSource } from "@/lib/types";
 import { PRIORITY_META } from "@/lib/types";
-import { deadlineChip, dueLabel, relativeTime } from "@/lib/format";
+import { deadlineChip, dueLabel, getDisplayTimeZone, relativeTime } from "@/lib/format";
+import { noDateIn, plainTask } from "@/lib/inboxNotes";
 import { cn } from "@/lib/utils";
 import type { InboxResolvePayload } from "@/lib/api";
 import { Button } from "@/components/ui/Button";
@@ -63,14 +63,7 @@ export function InboxCard({
     suggestion?.note ?? { title: "Captured", content: item.content };
 
   return (
-    <motion.article
-      layout
-      initial={{ opacity: 0, y: 10 }}
-      animate={{ opacity: 1, y: 0 }}
-      exit={{ opacity: 0, scale: 0.97, transition: { duration: 0.16 } }}
-      transition={{ type: "spring", stiffness: 420, damping: 38 }}
-      className="card overflow-hidden p-4"
-    >
+    <article className="card overflow-hidden p-4">
       <header className="mb-2 flex items-center gap-2">
         <span className="grid h-8 w-8 shrink-0 place-items-center rounded-2xl bg-sunken text-[15px]">
           {SOURCE_ICON[item.source]}
@@ -130,12 +123,20 @@ export function InboxCard({
                   mistaken for one the sender actually gave. */}
               {suggestion.dueSuggested && suggestion.dueWhy ? (
                 <p className="mt-1 text-[12px] leading-snug text-muted">
-                  No date was given — {suggestion.dueWhy}
+                  {noDateIn(item.source)} — {suggestion.dueWhy}
                 </p>
               ) : null}
             </>
           ) : null}
         </div>
+      ) : null}
+
+      {suggestion?.action === "ignore" ? (
+        <p className="mt-2 text-[13px] leading-snug text-muted">
+          {suggestion.duplicateOfTitle
+            ? `Already tracked — ${suggestion.duplicateOfTitle}`
+            : `Nothing to do here${suggestion.reason ? ` — ${suggestion.reason}` : ""}`}
+        </p>
       ) : null}
 
       <div className="mt-3 flex flex-wrap gap-2">
@@ -160,7 +161,7 @@ export function InboxCard({
             variant="primary"
             loading={busy === "task"}
             disabled={locked}
-            onClick={() => run("task", { action: "task", task: { title: item.content.slice(0, 120) } })}
+            onClick={() => run("task", { action: "task", task: plainTask(item, getDisplayTimeZone() ?? undefined) })}
           >
             Make task
           </Button>
@@ -202,6 +203,6 @@ export function InboxCard({
           Dismiss because…
         </Button>
       </div>
-    </motion.article>
+    </article>
   );
 }

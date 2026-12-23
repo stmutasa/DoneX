@@ -1,7 +1,8 @@
 import { NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
-import { inboxRepo } from "@/lib/db/repos";
+import { inboxRepo, settingsRepo } from "@/lib/db/repos";
+import { liveSuggestion } from "@/lib/inboxNotes";
 
 export const dynamic = "force-dynamic";
 
@@ -10,13 +11,16 @@ const bodySchema = z.object({
   source: z.literal("quick").optional(),
 });
 
-export async function GET(req: NextRequest) {
+/** Everything waiting, then the latest of what has been dealt with. */
+export async function GET() {
   const gate = await requireOwner();
   if (gate) return gate;
 
-  const status = new URL(req.url).searchParams.get("status");
-  const items = inboxRepo.list({ status: status === "all" ? "all" : "new" });
-  return NextResponse.json({ items, newCount: inboxRepo.newCount() });
+  const { tz } = settingsRepo.getApp();
+  const items = inboxRepo.list({ history: true }).map((item) =>
+    item.status === "new" ? { ...item, suggestion: liveSuggestion(item, tz) } : item,
+  );
+  return NextResponse.json({ items });
 }
 
 export async function POST(req: NextRequest) {

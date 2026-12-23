@@ -1,8 +1,17 @@
-import { alignSubtaskSpaces, getDb } from "@/lib/db";
-import { newId, nowIso, localDateKey, localTimeKey, addDaysToDateKey, isoFromLocal } from "@/lib/utils";
+import { getDb, mendTasks } from "@/lib/db";
+import {
+  addDaysToDateKey,
+  isoFromLocal,
+  localDateKey,
+  localTimeKey,
+  newId,
+  nowIso,
+  sameMoment,
+} from "@/lib/utils";
 import { effectivePriority } from "@/lib/deadline";
-import { anchorRule, nextOccurrence } from "@/lib/recurrence";
+import { anchorRule, landsOn, nextOccurrence } from "@/lib/recurrence";
 import type {
+  AlertState,
   AppSettings,
   Conversation,
   ChatMessageRecord,
@@ -11,6 +20,7 @@ import type {
   InboxSource,
   InboxStatus,
   InboxSuggestion,
+  LogbookDay,
   Note,
   Briefing,
   Project,
@@ -34,17 +44,13 @@ import crypto from "crypto";
 export const DEFAULT_SETTINGS: AppSettings = {
   pinHash: "",
   tz: "America/New_York",
-  theme: "system",
   ai: {
     provider: "openai",
     model: "",
     openaiModel: "",
     anthropicModel: "",
     geminiModel: "",
-    openaiKey: "",
-    anthropicKey: "",
     customBaseUrl: "",
-    customKey: "",
     customModel: "",
     fallbackProvider: "",
     fallbackModel: "",
@@ -180,17 +186,10 @@ export const sessionsRepo = {
       .prepare("SELECT role FROM sessions WHERE token=? AND created_at>=?")
       .get(token, sessionsRepo.liveSince()) as { role: string } | undefined;
     if (!row) return null;
-    getDb().prepare("UPDATE sessions SET last_seen_at=? WHERE token=?").run(nowIso(), token);
     return row.role === "partner" ? "partner" : "owner";
   },
   verify(token: string): boolean {
-    if (!token) return false;
-    const row = getDb()
-      .prepare("SELECT token FROM sessions WHERE token=? AND created_at>=?")
-      .get(token, sessionsRepo.liveSince());
-    if (!row) return false;
-    getDb().prepare("UPDATE sessions SET last_seen_at=? WHERE token=?").run(nowIso(), token);
-    return true;
+    return sessionsRepo.roleOf(token) !== null;
   },
   /** Tokens of every session that still counts. */
   liveTokens(): string[] {
@@ -206,9 +205,6 @@ export const sessionsRepo = {
   destroyRole(role: "owner" | "partner", exceptToken = ""): void {
     getDb().prepare("DELETE FROM sessions WHERE role=? AND token<>?").run(role, exceptToken);
   },
-  destroyAll(): void {
-    getDb().prepare("DELETE FROM sessions").run();
-  },
 };
 
 // ── Tasks ──────────────────────────────────────────────────────────────────
@@ -221,6 +217,7 @@ interface TaskRow {
   space: string;
   created_by: string;
   assigned_to: string | null;
+  assigned_by: string | null;
   priority: number;
   due_at: string | null;
   due_kind: string;
@@ -246,6 +243,7 @@ function rowToTask(r: TaskRow): Task {
     space: r.space === "joint" ? "joint" : "personal",
     createdBy: r.created_by === "partner" ? "partner" : "owner",
     assignedTo: r.assigned_to === "owner" || r.assigned_to === "partner" ? r.assigned_to : null,
+    assignedBy: r.assigned_by === "owner" || r.assigned_by === "partner" ? r.assigned_by : null,
     priority: r.priority as Task["priority"],
     dueAt: r.due_at,
     dueKind: r.due_kind === "by" ? "by" : "on",
@@ -288,17 +286,16 @@ const TASK_ORDER =
 /** Done tasks returned beside the open ones when a list asks for both. */
 const RECENT_DONE_LIMIT = 100;
 
+/**
+ * Open tasks Today shows: due before tomorrow (today and overdue), plus live
+ * "by" deadlines, which stay on it every day until their date passes.
+ * Takes one parameter, the start of tomorrow.
+ */
+const ON_TODAY = "status='open' AND due_at IS NOT NULL AND (due_at < ? OR due_kind='by')";
+
 /** A LIKE pattern that matches `q` literally; pair it with ESCAPE '\'. */
 function likeContains(q: string): string {
   return `%${q.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
-}
-
-/** Two due values name the same moment (or are both empty). */
-function sameMoment(a: string | null | undefined, b: string | null | undefined): boolean {
-  if (!a || !b) return !a && !b;
-  const ta = Date.parse(a);
-  const tb = Date.parse(b);
-  return Number.isNaN(ta) || Number.isNaN(tb) ? a === b : ta === tb;
 }
 
 /**
@@ -306,7 +303,8 @@ function sameMoment(a: string | null | undefined, b: string | null | undefined):
  * task that is several intervals overdue doesn't stay overdue. One with no
  * date yet counts today as done and lands, all-day, on the next matching day.
  * `rule` comes back with its anchor day pinned (see anchorRule), for the
- * caller to store, so a short month never pulls later repeats earlier.
+ * caller to store, so a short month never pulls later repeats earlier. An
+ * occurrence that was moved by hand counts from the day it was moved off.
  */
 function nextDueAfterDone(
   rule: RecurrenceRule,
@@ -315,16 +313,18 @@ function nextDueAfterDone(
   now: Date,
   tz: string
 ): { dueAt: string; allDay: boolean; rule: RecurrenceRule } {
+  const { movedFrom, ...plain } = rule;
   if (!dueAt) {
     const today = new Date(isoStartOfLocalDay(localDateKey(now, tz), tz));
-    const anchored = anchorRule(rule, today, tz);
+    const anchored = anchorRule(plain, today, tz);
     return { dueAt: nextOccurrence(anchored, today, tz).toISOString(), allDay: true, rule: anchored };
   }
-  const anchored = anchorRule(rule, new Date(dueAt), tz);
   // The wall-clock time the task is set for, read once and put back on every
   // step: carrying a spring-forward shift from step to step would leave a
   // 02:30 task at 03:30 for good.
   const time = localTimeKey(dueAt, tz);
+  const base = movedFrom ? isoFromLocal(movedFrom, time, tz) : dueAt;
+  const anchored = anchorRule(plain, new Date(base), tz);
   const atTime = (d: Date) => new Date(isoFromLocal(localDateKey(d, tz), time, tz));
   const todayKey = localDateKey(now, tz);
   const catchUp = (from: Date): Date => {
@@ -339,11 +339,11 @@ function nextDueAfterDone(
 
   // Daily and weekly repeats far behind skip whole periods first (which keeps
   // every-N phase), so a years-old date costs a few steps, not thousands.
-  let from = new Date(dueAt);
+  let from = new Date(base);
   const interval = Math.max(1, Math.round(anchored.interval ?? 1));
   const periodDays = anchored.freq === "daily" ? interval : anchored.freq === "weekly" ? 7 * interval : 0;
   if (periodDays) {
-    const dueKey = localDateKey(dueAt, tz);
+    const dueKey = localDateKey(base, tz);
     const behind = Math.round(
       (Date.parse(`${todayKey}T00:00:00Z`) - Date.parse(`${dueKey}T00:00:00Z`)) / 86_400_000
     );
@@ -376,15 +376,11 @@ export const tasksRepo = {
     const params: unknown[] = [filter.space === "joint" ? "joint" : "personal"];
 
     if (filter.view === "today") {
-      // open tasks due before tomorrow (today + overdue), plus live "by"
-      // deadlines — those stay on Today every day until their date passes
       if (filter.includeDone) {
-        where.push(
-          "((status='open' AND due_at IS NOT NULL AND (due_at < ? OR due_kind='by')) OR (status='done' AND completed_at >= ?))"
-        );
+        where.push(`((${ON_TODAY}) OR (status='done' AND completed_at >= ?))`);
         params.push(tomorrowStartIso, isoStartOfLocalDay(todayKey, tz));
       } else {
-        where.push("status='open' AND due_at IS NOT NULL AND (due_at < ? OR due_kind='by')");
+        where.push(ON_TODAY);
         params.push(tomorrowStartIso);
       }
     } else if (filter.view === "upcoming") {
@@ -415,10 +411,6 @@ export const tasksRepo = {
       where.push("(title LIKE ? ESCAPE '\\' OR notes LIKE ? ESCAPE '\\')");
       params.push(likeContains(filter.q), likeContains(filter.q));
     }
-    if (filter.dueBefore) {
-      where.push("due_at IS NOT NULL AND due_at < ?");
-      params.push(filter.dueBefore);
-    }
 
     const db = getDb();
     const rows = db
@@ -443,14 +435,16 @@ export const tasksRepo = {
       // Escalation-aware order: overdue first, then effective priority
       // (deadline tasks climb as their date nears), then due time.
       const startToday = isoStartOfLocalDay(todayKey, tz);
-      const rank = (t: Task): number => {
-        if (t.status === "done") return -2;
-        if (t.dueAt && t.dueAt < startToday) return 4;
-        return effectivePriority(t, tz);
-      };
+      const now = new Date();
+      const ranks = new Map<Task, number>();
+      for (const t of tasks) {
+        if (t.status === "done") ranks.set(t, -2);
+        else if (t.dueAt && t.dueAt < startToday) ranks.set(t, 4);
+        else ranks.set(t, effectivePriority(t, tz, now));
+      }
       tasks.sort(
         (a, b) =>
-          rank(b) - rank(a) ||
+          ranks.get(b)! - ranks.get(a)! ||
           (a.dueAt ?? "9999").localeCompare(b.dueAt ?? "9999") ||
           a.sort - b.sort
       );
@@ -458,16 +452,15 @@ export const tasksRepo = {
     return tasks;
   },
 
-  create(draft: TaskDraft, createdBy: "owner" | "partner" = "owner"): Task {
-    const id = newId();
+  create(draft: TaskDraft, createdBy: "owner" | "partner" = "owner", id = newId()): Task {
     const now = nowIso();
     // A subtask lives on its parent's list, whatever the caller sent.
     const parentSpace = draft.parentId ? spaceOf(draft.parentId) : null;
     const space = parentSpace ?? (draft.space === "joint" ? "joint" : "personal");
     getDb()
       .prepare(
-        `INSERT INTO tasks(id,title,notes,status,space,created_by,assigned_to,priority,due_at,due_kind,all_day,project_id,tags,parent_id,recurrence,location,sort,created_at,updated_at)
-         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
+        `INSERT INTO tasks(id,title,notes,status,space,created_by,assigned_to,assigned_by,priority,due_at,due_kind,all_day,project_id,tags,parent_id,recurrence,location,sort,created_at,updated_at)
+         VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`
       )
       .run(
         id,
@@ -477,11 +470,12 @@ export const tasksRepo = {
         space,
         createdBy,
         draft.assignedTo === "owner" || draft.assignedTo === "partner" ? draft.assignedTo : null,
+        draft.assignedTo ? createdBy : null,
         draft.priority ?? 0,
         draft.dueAt ?? null,
         draft.dueKind === "by" ? "by" : "on",
         draft.allDay ? 1 : 0,
-        draft.projectId ?? null,
+        space === "joint" ? null : (draft.projectId ?? null),
         JSON.stringify(draft.tags ?? []),
         draft.parentId || null,
         draft.recurrence ? JSON.stringify(draft.recurrence) : null,
@@ -493,7 +487,7 @@ export const tasksRepo = {
     return this.get(id)!;
   },
 
-  update(id: string, patch: TaskPatch): Task | null {
+  update(id: string, patch: TaskPatch, by?: SessionRole): Task | null {
     const existing = this.get(id);
     if (!existing) return null;
     const db = getDb();
@@ -507,8 +501,18 @@ export const tasksRepo = {
     const effective: TaskPatch = { ...patch };
     // Personal projects don't hold shared tasks, and only the shared list has
     // someone else to hand a task to.
-    if (moved && space === "joint") effective.projectId = null;
+    if (space === "joint") effective.projectId = null;
     if (moved && space === "personal") effective.assignedTo = null;
+    // Moving a repeat to a day its rule never lands on moves this occurrence
+    // alone, so remember which one it is. A day it does land on restarts the
+    // count from there.
+    const rule = existing.recurrence;
+    if (rule && "dueAt" in patch && !("recurrence" in patch) && !sameMoment(patch.dueAt, existing.dueAt)) {
+      const { tz } = settingsRepo.getApp();
+      const { movedFrom = existing.dueAt && localDateKey(existing.dueAt, tz), ...plain } = rule;
+      const oneOff = patch.dueAt && movedFrom && !landsOn(plain, new Date(patch.dueAt), tz);
+      effective.recurrence = oneOff ? { ...plain, movedFrom } : plain;
+    }
 
     const sets: string[] = ["updated_at=?"];
     const params: unknown[] = [now];
@@ -533,6 +537,10 @@ export const tasksRepo = {
         sets.push(`${col}=?`);
         params.push(conv(effective[key]));
       }
+    }
+    if ("assignedTo" in effective && (effective.assignedTo ?? null) !== existing.assignedTo) {
+      sets.push("assigned_by=?");
+      params.push(effective.assignedTo ? (by ?? null) : null);
     }
     if (moved) {
       sets.push("space=?");
@@ -570,17 +578,20 @@ export const tasksRepo = {
    * so a second tick from another device or a replayed request can't log
    * twice, skip an occurrence or delete real history; `changed` says whether
    * anything happened. `expectedDueAt` is the due the caller was looking at:
-   * a repeat that has moved on since then is left alone. `by` is who ticked it.
+   * a repeat that has moved on since then is left alone. `by` is who ticked
+   * it, and `at` when, for a tick made offline: a time ahead of the server's
+   * clock counts as now.
    */
   setDone(
     id: string,
     done: boolean,
-    opts: { by?: SessionRole; expectedDueAt?: string | null } = {}
+    opts: { by?: SessionRole; expectedDueAt?: string | null; at?: string } = {}
   ): { task: Task | null; recurred: boolean; changed: boolean } {
     const task = this.get(id);
     if (!task) return { task: null, recurred: false, changed: false };
     const tz = settingsRepo.getApp().tz;
     const now = nowIso();
+    const at = opts.at && opts.at < now ? opts.at : now;
     const db = getDb();
     const unchanged = { task, recurred: false, changed: false };
 
@@ -590,10 +601,10 @@ export const tasksRepo = {
         if (opts.expectedDueAt !== undefined && !sameMoment(opts.expectedDueAt, task.dueAt)) {
           return unchanged;
         }
-        const next = nextDueAfterDone(task.recurrence, task.dueAt, task.allDay, new Date(now), tz);
+        const next = nextDueAfterDone(task.recurrence, task.dueAt, task.allDay, new Date(at), tz);
         const rule = JSON.stringify(next.rule);
         db.transaction(() => {
-          completionsRepo.log(task.id, task.title, now, localDateKey(now, tz), opts.by);
+          completionsRepo.log(task.id, task.title, at, localDateKey(at, tz), opts.by);
           db.prepare(
             "UPDATE tasks SET due_at=?, all_day=?, notified_at=NULL, updated_at=? WHERE id=?"
           ).run(next.dueAt, next.allDay ? 1 : 0, now, id);
@@ -602,13 +613,17 @@ export const tasksRepo = {
           if (rule !== JSON.stringify(task.recurrence)) {
             db.prepare("UPDATE tasks SET recurrence=? WHERE id=?").run(rule, id);
           }
+          // The next one starts with its steps open; their ticks stay in the Logbook.
+          db.prepare(
+            "UPDATE tasks SET status='open', completed_at=NULL, updated_at=? WHERE parent_id=? AND status='done'"
+          ).run(now, id);
         })();
         return { task: this.get(id), recurred: true, changed: true };
       }
       db.transaction(() => {
-        completionsRepo.log(task.id, task.title, now, localDateKey(now, tz), opts.by);
+        completionsRepo.log(task.id, task.title, at, localDateKey(at, tz), opts.by);
         db.prepare("UPDATE tasks SET status='done', completed_at=?, updated_at=? WHERE id=?").run(
-          now,
+          at,
           now,
           id
         );
@@ -658,13 +673,31 @@ export const tasksRepo = {
     return { task: this.get(task.id), removed: true, reopened };
   },
 
-  reorder(ids: string[]): void {
+  /**
+   * All-day dates are midnight in the app's time zone, so when that changes
+   * they are written again to stay on their day. A date that can't be read is
+   * left as it is.
+   */
+  rezone(from: string, to: string): void {
     const db = getDb();
-    const stmt = db.prepare("UPDATE tasks SET sort=? WHERE id=?");
-    const tx = db.transaction((list: string[]) => {
-      list.forEach((id, i) => stmt.run(i, id));
-    });
-    tx(ids);
+    const moved = (iso: string) => isoFromLocal(localDateKey(iso, from), "00:00", to);
+    const readable = (iso: string | null | undefined): iso is string => !!iso && !Number.isNaN(Date.parse(iso));
+    const tasks = db
+      .prepare("SELECT id, due_at, nudged_due_at FROM tasks WHERE all_day=1 AND due_at IS NOT NULL")
+      .all() as { id: string; due_at: string; nudged_due_at: string | null }[];
+    const put = db.prepare("UPDATE tasks SET due_at=?, nudged_due_at=? WHERE id=?");
+    for (const t of tasks) {
+      if (!readable(t.due_at)) continue;
+      const due = moved(t.due_at);
+      // The nudge remembers the exact due it was about.
+      put.run(due, t.nudged_due_at === t.due_at ? due : t.nudged_due_at, t.id);
+    }
+    // What triage suggested, and nobody has dealt with yet, too.
+    for (const { id, suggestion } of inboxRepo.list()) {
+      const task = suggestion?.task;
+      if (!task?.allDay || !readable(task.dueAt)) continue;
+      inboxRepo.setSuggestion(id, { ...suggestion!, task: { ...task, dueAt: moved(task.dueAt) } });
+    }
   },
 
   /** Open, timed tasks whose due moment has passed and were never notified */
@@ -698,7 +731,6 @@ export const tasksRepo = {
     getDb().prepare("UPDATE tasks SET nudged_due_at=? WHERE id=?").run(dueAt, id);
   },
 
-  /** Open, top-level tasks that carry a location. */
   /** Open, top-level, project-less tasks that carry a location. */
   located(): Task[] {
     const rows = getDb()
@@ -721,23 +753,21 @@ export const tasksRepo = {
     return [...set].sort();
   },
 
-  counts(): { open: number; overdue: number } {
-    const settings = settingsRepo.getApp();
-    const todayKey = localDateKey(new Date(), settings.tz);
-    const startToday = isoStartOfLocalDay(todayKey, settings.tz);
-    const open = (
-      getDb()
-        .prepare("SELECT COUNT(*) c FROM tasks WHERE status='open' AND parent_id IS NULL AND space='personal'")
-        .get() as { c: number }
-    ).c;
-    const overdue = (
-      getDb()
-        .prepare(
-          "SELECT COUNT(*) c FROM tasks WHERE status='open' AND parent_id IS NULL AND space='personal' AND due_at IS NOT NULL AND due_at < ?"
-        )
-        .get(startToday) as { c: number }
-    ).c;
-    return { open, overdue };
+  /** Open personal tasks: all of them, those Today shows, and those past their day. */
+  counts(): { open: number; today: number; overdue: number } {
+    const { tz } = settingsRepo.getApp();
+    const todayKey = localDateKey(new Date(), tz);
+    return getDb()
+      .prepare(
+        `SELECT COUNT(*) open,
+           COUNT(CASE WHEN ${ON_TODAY} THEN 1 END) today,
+           COUNT(CASE WHEN due_at < ? THEN 1 END) overdue
+         FROM tasks WHERE status='open' AND parent_id IS NULL AND space='personal'`
+      )
+      .get(
+        isoStartOfLocalDay(addDaysToDateKey(todayKey, 1), tz),
+        isoStartOfLocalDay(todayKey, tz)
+      ) as { open: number; today: number; overdue: number };
   },
 };
 
@@ -838,6 +868,11 @@ export const usageRepo = {
   },
 };
 
+/** What the Logbook holds: project work has its own tab, with its subtasks. */
+const FROM_LOGBOOK = `FROM completions c LEFT JOIN tasks t ON t.id = c.task_id
+  LEFT JOIN tasks p ON p.id = t.parent_id
+  WHERE c.completed_by='owner' AND t.project_id IS NULL AND p.project_id IS NULL`;
+
 // The owner-facing figures below (stats, streak, Logbook, weekly review) count
 // only the owner's own ticks, never the partner's on the shared list.
 export const completionsRepo = {
@@ -886,19 +921,16 @@ export const completionsRepo = {
       .get(fromKey, toKey) as { c: number };
     return row.c;
   },
-  /** The owner's own ticks, on either list, grouped newest-day-first for the
-   *  Logbook (project work stays on its own tab). */
-  logbook(fromKey: string, toKey: string): { dateLocal: string; entries: { id: string; taskId: string; title: string; completedAt: string }[] }[] {
+  /** The owner's own ticks, on either list, grouped newest-day-first. */
+  logbook(fromKey: string, toKey: string): LogbookDay[] {
     const rows = getDb()
       .prepare(
-        `SELECT c.id, c.task_id, c.title, c.completed_at, c.date_local
-         FROM completions c LEFT JOIN tasks t ON t.id = c.task_id
-         WHERE c.date_local >= ? AND c.date_local <= ? AND c.completed_by='owner'
-           AND t.project_id IS NULL
-         ORDER BY c.completed_at DESC LIMIT 500`
+        `SELECT c.id, c.task_id, c.title, c.completed_at, c.date_local ${FROM_LOGBOOK}
+           AND c.date_local >= ? AND c.date_local <= ?
+         ORDER BY c.completed_at DESC`
       )
       .all(fromKey, toKey) as { id: string; task_id: string; title: string; completed_at: string; date_local: string }[];
-    const byDay = new Map<string, { id: string; taskId: string; title: string; completedAt: string }[]>();
+    const byDay = new Map<string, LogbookDay["entries"]>();
     for (const r of rows) {
       const list = byDay.get(r.date_local) ?? [];
       list.push({ id: r.id, taskId: r.task_id, title: r.title, completedAt: r.completed_at });
@@ -907,6 +939,10 @@ export const completionsRepo = {
     return [...byDay.entries()]
       .sort(([a], [b]) => b.localeCompare(a))
       .map(([dateLocal, entries]) => ({ dateLocal, entries }));
+  },
+  /** Whether the Logbook goes back further than this day. */
+  loggedBefore(dateKey: string): boolean {
+    return !!getDb().prepare(`SELECT 1 ${FROM_LOGBOOK} AND c.date_local < ? LIMIT 1`).get(dateKey);
   },
 
   listRange(fromKey: string, toKey: string): { title: string; dateLocal: string }[] {
@@ -921,8 +957,7 @@ export const completionsRepo = {
 
 export const statsRepo = {
   summary(): StatsSummary {
-    const settings = settingsRepo.getApp();
-    const tz = settings.tz;
+    const { tz } = settingsRepo.getApp();
     const todayKey = localDateKey(new Date(), tz);
     const from = addDaysToDateKey(todayKey, -370);
     const byDay = completionsRepo.countsByDay(from, todayKey);
@@ -942,14 +977,13 @@ export const statsRepo = {
     }
 
     const counts = tasksRepo.counts();
-    const doneToday = byDay.get(todayKey) ?? 0;
-    const openToday = tasksRepo.list({ view: "today" }).length;
     return {
-      today: { done: doneToday, open: openToday },
+      today: { done: byDay.get(todayKey) ?? 0, open: counts.today },
       streakDays: streak,
       week,
       totalOpen: counts.open,
       overdue: counts.overdue,
+      inboxNew: inboxRepo.newCount(),
     };
   },
 };
@@ -1097,7 +1131,7 @@ export const notesRepo = {
     }
     const rows = getDb()
       .prepare(
-        `SELECT * FROM notes WHERE ${where.join(" AND ")} ORDER BY pinned DESC, updated_at DESC LIMIT 200`
+        `SELECT * FROM notes WHERE ${where.join(" AND ")} ORDER BY pinned DESC, updated_at DESC`
       )
       .all(...params) as NoteRow[];
     return rows.map(rowToNote);
@@ -1115,8 +1149,7 @@ export const notesRepo = {
     const r = rows.find((row) => nameKey(row.title) === want);
     return r ? this.get(r.id) : null;
   },
-  create(input: Partial<Note> & { kind?: Note["kind"] }): Note {
-    const id = newId();
+  create(input: Partial<Omit<Note, "id">>, id = newId()): Note {
     const now = nowIso();
     getDb()
       .prepare(
@@ -1150,6 +1183,14 @@ export const notesRepo = {
     getDb().prepare(`UPDATE notes SET ${sets.join(", ")} WHERE id=?`).run(...params);
     return this.get(id);
   },
+  /** Ticks one item. Not an edit: the note keeps its place in the list. */
+  tick(id: string, itemId: string, done: boolean): Note | null {
+    const items = this.get(id)?.items;
+    if (!items?.some((i) => i.id === itemId)) return null;
+    const next = items.map((i) => (i.id === itemId ? { ...i, done } : i));
+    getDb().prepare("UPDATE notes SET items=? WHERE id=?").run(JSON.stringify(next), id);
+    return this.get(id);
+  },
   remove(id: string): void {
     getDb().prepare("DELETE FROM notes WHERE id=?").run(id);
   },
@@ -1167,6 +1208,7 @@ interface InboxRow {
   status: string;
   suggestion: string | null;
   resolved_task_id: string | null;
+  settled_at: string | null;
   created_at: string;
 }
 
@@ -1181,30 +1223,30 @@ function rowToInbox(r: InboxRow): InboxItem {
     status: r.status as InboxStatus,
     suggestion: r.suggestion ? JSON.parse(r.suggestion) : null,
     resolvedTaskId: r.resolved_task_id,
+    settledAt: r.settled_at,
     createdAt: r.created_at,
   };
 }
 
 export const inboxRepo = {
-  list(opts: { status?: InboxStatus | "all" } = {}): InboxItem[] {
-    const status = opts.status ?? "new";
-    const rows = (
-      status === "all"
-        ? // Every unresolved item, plus the latest 100 of history: a burst of
-          // auto-dismissed mail must never push something still waiting out.
-          getDb()
-            .prepare(
-              `SELECT * FROM inbox_items WHERE status='new'
-               UNION ALL
-               SELECT * FROM (SELECT * FROM inbox_items WHERE status<>'new' ORDER BY received_at DESC LIMIT 100)
-               ORDER BY received_at DESC`
-            )
-            .all()
-        : getDb()
-            .prepare("SELECT * FROM inbox_items WHERE status=? ORDER BY received_at DESC LIMIT 100")
-            .all(status)
-    ) as InboxRow[];
-    return rows.map(rowToInbox);
+  /** Everything waiting, newest first. With `history`, then the 100 items that
+   *  left the inbox most recently — which is when they left, not when they
+   *  came: one cleared after a week belongs at the top, not past the end. */
+  list(opts: { history?: boolean } = {}): InboxItem[] {
+    const db = getDb();
+    const waiting = db.prepare("SELECT * FROM inbox_items WHERE status='new' ORDER BY received_at DESC").all();
+    const settled = opts.history
+      ? db
+          .prepare(
+            "SELECT * FROM inbox_items WHERE status<>'new' ORDER BY COALESCE(settled_at, received_at) DESC LIMIT 100"
+          )
+          .all()
+      : [];
+    return ([...waiting, ...settled] as InboxRow[]).map(rowToInbox);
+  },
+  /** Whether something from outside has been taken in before, whatever became of it. */
+  has(externalId: string): boolean {
+    return !!getDb().prepare("SELECT 1 FROM inbox_items WHERE external_id=?").get(externalId);
   },
   /** Items still waiting that landed at or before `cutoffIso`, however many. */
   waitingSince(cutoffIso: string): InboxItem[] {
@@ -1251,18 +1293,20 @@ export const inboxRepo = {
       .run(JSON.stringify(suggestion), id);
   },
   /** Bring a resolved/dismissed item back to the inbox for fresh triage. Its
-   *  week in the inbox starts again from now. */
+   *  week in the inbox starts again from now, and `settled_at` stays as the
+   *  sign that it was brought back (an older version put it away without one). */
   restore(id: string): void {
     getDb()
       .prepare(
-        "UPDATE inbox_items SET status='new', suggestion=NULL, resolved_task_id=NULL, created_at=? WHERE id=?"
+        `UPDATE inbox_items SET status='new', suggestion=NULL, resolved_task_id=NULL,
+           settled_at=COALESCE(settled_at, received_at), created_at=? WHERE id=?`
       )
       .run(nowIso(), id);
   },
   resolve(id: string, status: "resolved" | "dismissed", resolvedTaskId?: string | null): void {
     getDb()
-      .prepare("UPDATE inbox_items SET status=?, resolved_task_id=? WHERE id=?")
-      .run(status, resolvedTaskId ?? null, id);
+      .prepare("UPDATE inbox_items SET status=?, resolved_task_id=?, settled_at=? WHERE id=?")
+      .run(status, resolvedTaskId ?? null, nowIso(), id);
   },
   newCount(): number {
     const row = getDb()
@@ -1296,6 +1340,9 @@ function rowToFeedback(r: FeedbackRow): TriageFeedback {
   };
 }
 
+/** How many lessons are kept; the newest of each kind go into the prompt. */
+const MAX_LESSONS = 100;
+
 export const feedbackRepo = {
   add(input: {
     kind: TriageFeedback["kind"];
@@ -1317,18 +1364,18 @@ export const feedbackRepo = {
       input.source,
       nowIso()
     );
-    // Bounded memory: the prompt only ever reads the newest lessons anyway.
     db.prepare(
-      "DELETE FROM triage_feedback WHERE id NOT IN (SELECT id FROM triage_feedback ORDER BY created_at DESC LIMIT 100)"
-    ).run();
+      "DELETE FROM triage_feedback WHERE id NOT IN (SELECT id FROM triage_feedback ORDER BY created_at DESC LIMIT ?)"
+    ).run(MAX_LESSONS);
     return rowToFeedback(
       db.prepare("SELECT * FROM triage_feedback WHERE id=?").get(id) as FeedbackRow
     );
   },
-  list(limit = 50): TriageFeedback[] {
+  /** Every lesson, newest first. */
+  list(): TriageFeedback[] {
     const rows = getDb()
-      .prepare("SELECT * FROM triage_feedback ORDER BY created_at DESC LIMIT ?")
-      .all(limit) as FeedbackRow[];
+      .prepare("SELECT * FROM triage_feedback ORDER BY created_at DESC")
+      .all() as FeedbackRow[];
     return rows.map(rowToFeedback);
   },
   remove(id: string): void {
@@ -1336,7 +1383,7 @@ export const feedbackRepo = {
   },
 };
 
-// ── Plans / briefings / reviews ────────────────────────────────────────────
+// ── Briefings / reviews ────────────────────────────────────────────────────
 
 export const briefingsRepo = {
   get(dateLocal: string): Briefing | null {
@@ -1441,6 +1488,9 @@ export const conversationsRepo = {
 
 // ── Push subscriptions ─────────────────────────────────────────────────────
 
+/** "sched." keys describe this server, so a restore leaves them alone. */
+const KV_PUSH_MISSED = "sched.pushMissed.";
+
 export const pushRepo = {
   /**
    * Upserts a device's subscription under the role (and, when given, the
@@ -1469,6 +1519,7 @@ export const pushRepo = {
   },
   list(roles?: ("owner" | "partner")[]): {
     endpoint: string;
+    role: "owner" | "partner";
     subscription: Record<string, unknown>;
   }[] {
     const all = getDb().prepare("SELECT * FROM push_subscriptions").all() as {
@@ -1478,12 +1529,20 @@ export const pushRepo = {
     }[];
     const wanted = roles ?? ["owner", "partner"];
     return all
-      .filter((r) => wanted.includes(r.role === "partner" ? "partner" : "owner"))
       .map((r) => {
         const subscription = JSON.parse(r.subscription) as Record<string, unknown>;
         delete subscription._session;
-        return { endpoint: r.endpoint, subscription };
-      });
+        const role = r.role === "partner" ? ("partner" as const) : ("owner" as const);
+        return { endpoint: r.endpoint, role, subscription };
+      })
+      .filter((r) => wanted.includes(r.role));
+  },
+  state(role: "owner" | "partner"): AlertState {
+    return { on: pushRepo.list([role]).length > 0, missed: settingsRepo.getKV(KV_PUSH_MISSED + role) ?? "" };
+  },
+  /** Notes why the last alert reached none of someone's devices, or "" that one did. */
+  noteMissed(role: "owner" | "partner", why: string): void {
+    if (pushRepo.state(role).missed !== why) settingsRepo.setKV(KV_PUSH_MISSED + role, why);
   },
   /** Drops every subscription of one role. */
   removeRole(role: "owner" | "partner"): void {
@@ -1582,7 +1641,6 @@ export function tableColumns(table: string): Set<string> {
   );
 }
 
-/** What exportAll writes, by file key and table, and the columns holding JSON. */
 const isRecord = (v: unknown): boolean => v !== null && typeof v === "object" && !Array.isArray(v);
 const isInt = (v: unknown, min: number, max: number): boolean =>
   Number.isInteger(v) && (v as number) >= min && (v as number) <= max;
@@ -1594,7 +1652,8 @@ const isRule = (v: unknown): boolean => {
     (r.interval === undefined || isInt(r.interval, 1, 1000)) &&
     (r.byWeekday === undefined ||
       (Array.isArray(r.byWeekday) && r.byWeekday.every((d) => isInt(d, 0, 6)))) &&
-    (r.byMonthDay === undefined || isInt(r.byMonthDay, 1, 31))
+    (r.byMonthDay === undefined || isInt(r.byMonthDay, 1, 31)) &&
+    (r.movedFrom === undefined || /^\d{4}-\d{2}-\d{2}$/.test(String(r.movedFrom)))
   );
 };
 
@@ -1701,8 +1760,7 @@ export function importAll(data: Record<string, unknown>): {
       if (!Array.isArray(rows)) throw new ImportError(`“${spec.key}” in that file is not a list`);
       insertRows(spec, rows);
     }
-    // An older file can carry personal subtasks under joint tasks back in.
-    alignSubtaskSpaces(db);
+    mendTasks(db);
   });
   tx();
   return { imported, counts };

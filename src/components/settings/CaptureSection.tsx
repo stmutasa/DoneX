@@ -60,7 +60,7 @@ export function CaptureSection({ settings, mutate }: SectionProps) {
   return (
     <SettingsCard
       id="capture"
-      title="Capture (SMS)"
+      title="SMS capture"
       description="Forward texts into your inbox from any automation app."
     >
       <div className="flex items-center justify-between gap-3">

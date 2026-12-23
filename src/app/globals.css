@@ -23,7 +23,7 @@
   --grad-a: #f59f00;
   --grad-b: #f0442e;
   --ok: #2f9e44;
-  --warn: #e8a002;
+  --warn: #8a5f00;
   /* person hues for shared surfaces — each pickable in Settings → Shared list */
   --hue-blue: #2f6fdd;
   --hue-blue-soft: rgba(47, 111, 221, 0.14);
@@ -97,6 +97,8 @@ body {
   -webkit-font-smoothing: antialiased;
   -webkit-tap-highlight-color: transparent;
   overscroll-behavior-y: none;
+  /* A pasted link has no spaces to break at. */
+  overflow-wrap: break-word;
 }
 
 ::selection {
@@ -159,15 +161,125 @@ body {
   transition: color 240ms ease;
 }
 
-/* Skeleton shimmer */
+/* Placeholders breathe while a list loads. Fading costs next to nothing;
+   a sweeping gradient repaints all the time, just when the page is busy. */
 .skeleton {
-  background: linear-gradient(
-    90deg,
-    var(--bg-sunken) 25%,
-    var(--bg-elev) 50%,
-    var(--bg-sunken) 75%
-  );
-  background-size: 200% 100%;
-  animation: shimmer 1.6s linear infinite;
+  background: var(--bg-sunken);
   border-radius: 12px;
+  animation: skeleton 1.6s ease-in-out infinite;
+}
+@keyframes skeleton {
+  50% {
+    opacity: 0.55;
+  }
+}
+
+/* Arriving and leaving (components/ui/Presence.tsx marks the elements) */
+[data-entering] {
+  animation: arrive 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+[data-leaving] {
+  animation: leave 160ms ease-in forwards;
+  pointer-events: none;
+}
+@keyframes arrive {
+  from {
+    opacity: 0;
+    transform: translateY(var(--arrive-from, 8px));
+  }
+}
+@keyframes leave {
+  to {
+    opacity: 0;
+    transform: scale(0.97);
+  }
+}
+
+/* A row also gives up its height on the way out, so the rows below slide up
+   rather than jump. It needs exactly one child. */
+.leaves-row[data-leaving] {
+  display: grid;
+  animation: leave-row 200ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+.leaves-row[data-leaving] > * {
+  min-height: 0;
+  overflow: hidden;
+  animation: leave-row-box 200ms cubic-bezier(0.4, 0, 0.2, 1) forwards;
+}
+@keyframes leave-row-box {
+  to {
+    padding-top: 0;
+    padding-bottom: 0;
+    border-top-width: 0;
+    border-bottom-width: 0;
+  }
+}
+@keyframes leave-row {
+  from {
+    grid-template-rows: 1fr;
+  }
+  to {
+    grid-template-rows: 0fr;
+    margin-top: 0;
+    opacity: 0;
+  }
+}
+
+/* A panel that unfolds and folds away. Also exactly one child. */
+.folds {
+  display: grid;
+}
+.folds[data-entering] {
+  animation: unfold 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.folds[data-leaving] {
+  animation: leave-row 200ms cubic-bezier(0.22, 1, 0.36, 1) forwards;
+}
+.folds[data-entering] > *,
+.folds[data-leaving] > * {
+  min-height: 0;
+  overflow: hidden;
+}
+@keyframes unfold {
+  from {
+    grid-template-rows: 0fr;
+    opacity: 0;
+  }
+  to {
+    grid-template-rows: 1fr;
+  }
+}
+
+/* Sheets slide up from the bottom edge. No forwards fill on the way in: it
+   would override the inline transform that follows a dragging finger. */
+.sheet-in {
+  animation: sheet-in 340ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+.sheet-out {
+  animation: sheet-out 260ms cubic-bezier(0.4, 0, 1, 1) forwards;
+}
+@keyframes sheet-in {
+  from {
+    transform: translateY(100%);
+    opacity: 0.6;
+  }
+}
+@keyframes sheet-out {
+  to {
+    transform: translateY(100%);
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  [data-entering],
+  [data-leaving],
+  .leaves-row[data-leaving] > *,
+  .sheet-in,
+  .sheet-out {
+    animation-duration: 1ms !important;
+  }
+  .skeleton {
+    animation: none;
+  }
 }

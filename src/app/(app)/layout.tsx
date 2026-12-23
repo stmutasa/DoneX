@@ -1,18 +1,18 @@
 import { redirect } from "next/navigation";
 import type { ReactNode } from "react";
-import { getAuthState } from "@/lib/auth";
+import { describeSession, getAuthState, sessionRole } from "@/lib/auth";
 import { Providers } from "@/components/shell/Providers";
 import { AppShell } from "@/components/shell/AppShell";
 
 export const dynamic = "force-dynamic";
 
 export default async function AppLayout({ children }: { children: ReactNode }) {
-  const state = await getAuthState();
-  if (state === "setup") redirect("/setup");
-  if (state === "login") redirect("/login");
+  if ((await getAuthState()) === "setup") redirect("/setup");
+  const role = await sessionRole();
+  if (!role) redirect("/login");
 
   return (
-    <Providers>
+    <Providers me={describeSession(role)}>
       <AppShell>{children}</AppShell>
     </Providers>
   );

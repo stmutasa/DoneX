@@ -1,7 +1,7 @@
 "use client";
 
-import { useState } from "react";
-import useSWR from "swr";
+import { useRef, useState } from "react";
+import useSWR, { mutate as refresh } from "swr";
 import { backupsApi, fetcher } from "@/lib/api";
 import { relativeTime } from "@/lib/format";
 import { cn } from "@/lib/utils";
@@ -9,7 +9,7 @@ import { Button } from "@/components/ui/Button";
 import { SkeletonRows } from "@/components/ui/Misc";
 import { useConfirm } from "@/components/ui/Confirm";
 import { useToast } from "@/components/ui/Toast";
-import { IconDownload, IconTrash } from "@/components/ui/icons";
+import { IconDownload, IconTrash, IconUpload } from "@/components/ui/icons";
 import { Divider, SettingsCard } from "./common";
 
 interface Snapshot {
@@ -30,6 +30,7 @@ const KIND_LABEL: Record<string, string> = {
   weekly: "Weekly",
   manual: "Manual",
   "pre-restore": "Before a restore",
+  uploaded: "Added from a file",
   unreadable: "Unreadable",
 };
 
@@ -50,6 +51,7 @@ export function BackupsSection() {
   const confirm = useConfirm();
   const { data, isLoading, mutate } = useSWR<Payload>("/api/backups", fetcher);
   const [busy, setBusy] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
 
   const backUpNow = async () => {
     setBusy(true);
@@ -64,20 +66,39 @@ export function BackupsSection() {
     }
   };
 
-  const restore = async (snap: Snapshot) => {
-    const everything = await confirm({
-      title: "Restore this backup?",
-      message:
-        "Your tasks, notes, projects, inbox and history are replaced with the contents of this file. A copy of how things look right now is saved first, so this can be undone.",
-      confirmLabel: "Restore data",
-    });
-    if (!everything) return;
+  const addFile = async (file: File | undefined) => {
+    if (fileRef.current) fileRef.current.value = "";
+    if (!file) return;
     setBusy(true);
     try {
-      const res = await backupsApi.restore(snap.name, false);
+      const { snapshot } = await backupsApi.add(file);
       await mutate();
+      toast.success(`Added the backup from ${relativeTime(snapshot.createdAt)}. Restore it from the list.`);
+    } catch (err) {
+      toast.error(err instanceof Error ? err.message : "Could not add that file");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const restore = async (snap: Snapshot, withSettings = false) => {
+    const ok = await confirm({
+      title: withSettings ? "Restore everything in this backup?" : "Restore this backup?",
+      message: `Your tasks, notes, projects, inbox and history are replaced with the contents of this file. ${
+        withSettings
+          ? "Your settings, PINs, calendars and Google connection go back to what they were then, too. "
+          : ""
+      }A copy of how things look right now is saved first, so this can be undone.`,
+      confirmLabel: withSettings ? "Restore everything" : "Restore data",
+    });
+    if (!ok) return;
+    setBusy(true);
+    try {
+      const res = await backupsApi.restore(snap.name, withSettings);
+      await mutate();
+      void refresh(() => true);
       const n = Object.values(res.restored).reduce((a, b) => a + b, 0);
-      toast.success(`Restored ${n} rows. Reload to see them.`);
+      toast.success(`Restored ${n} rows`);
     } catch (err) {
       toast.error(err instanceof Error ? err.message : "Restore failed");
       // Refresh either way, so the list shows what the server holds now.
@@ -151,13 +172,29 @@ export function BackupsSection() {
             <Button variant="primary" loading={busy} onClick={() => void backUpNow()}>
               Back up now
             </Button>
+            <Button
+              disabled={busy}
+              icon={<IconUpload className="h-4 w-4 text-accent" />}
+              onClick={() => fileRef.current?.click()}
+            >
+              Add from a file
+            </Button>
+            {/* No type filter: phones grey out files whose type they don't know. */}
+            <input
+              ref={fileRef}
+              type="file"
+              className="hidden"
+              aria-label="Backup file"
+              onChange={(e) => void addFile(e.target.files?.[0])}
+            />
           </div>
 
           <p className="text-[12px] leading-snug text-faint">
             Snapshots live on the same server as the app, which protects you from a bad import
             or a change you regret — but not from losing the server itself. Download one now
             and then whenever the Sunday reminder arrives, and you always have a copy elsewhere.
-            The file includes your settings and API keys, so treat it like a password.
+            If you ever start over, add that file here and restore it. It includes your settings,
+            Google sign-in and private links, so treat it like a password.
           </p>
 
           {data && data.snapshots.length > 0 ? (
@@ -192,6 +229,12 @@ export function BackupsSection() {
                       <Button size="sm" disabled={busy} onClick={() => void restore(snap)}>
                         Restore
                       </Button>
+                      {/* Settings need bringing back when the server was lost, or to undo having done so. */}
+                      {snap.kind === "uploaded" || snap.kind === "pre-restore" ? (
+                        <Button size="sm" disabled={busy} onClick={() => void restore(snap, true)}>
+                          Restore with settings
+                        </Button>
+                      ) : null}
                       <span className="flex-1" />
                       <button
                         type="button"

@@ -11,9 +11,14 @@ export async function POST(req: NextRequest) {
   const gate = await requireOwner();
   if (gate) return gate;
 
-  const parsed = bodySchema.safeParse(await req.json().catch(() => null));
+  const body = await req.json().catch(() => null);
+  const parsed = bodySchema.safeParse(body);
   if (!parsed.success) {
-    return NextResponse.json({ error: "Invalid export file" }, { status: 400 });
+    const backup = body?.version === 2 && body.data;
+    return NextResponse.json(
+      { error: backup ? "That is a backup, not an export. Add it under Backups." : "Invalid export file" },
+      { status: 400 },
+    );
   }
 
   // Nothing is written unless the whole file goes in.

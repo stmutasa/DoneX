@@ -1,5 +1,6 @@
 import { afterAll, describe, expect, it } from "vitest";
-import { byStart, covers, dayKeyOf, layoutLanes, segmentOn, spanOf } from "@/lib/calendarDays";
+import { dayKeyOf, itemsByDay, layoutLanes, segmentOn, spanOf } from "@/lib/calendarDays";
+import { setDisplayTimeZone } from "@/lib/format";
 import type { CalendarEvent } from "@/lib/types";
 
 // The viewer is in New York, behind UTC, where a date read as UTC midnight
@@ -36,12 +37,10 @@ describe("dayKeyOf", () => {
   });
 });
 
-describe("spanOf / covers", () => {
+describe("spanOf", () => {
   it("runs an all-day event to the day before its exclusive end", () => {
     const vacation = ev("Vacation", "2026-10-30", "2026-11-04", true);
     expect(spanOf(vacation)).toEqual({ first: "2026-10-30", last: "2026-11-03" });
-    expect(covers(vacation, "2026-11-01")).toBe(true);
-    expect(covers(vacation, "2026-11-04")).toBe(false);
   });
 
   it("carries an overnight event into the next morning", () => {
@@ -90,13 +89,36 @@ describe("layoutLanes", () => {
   });
 });
 
-describe("byStart", () => {
+describe("itemsByDay", () => {
+  const days = ["2026-10-25", "2026-10-26", "2026-10-27"];
+  const on = (map: ReturnType<typeof itemsByDay>) =>
+    [...map].map(([key, day]) => [
+      key.slice(8),
+      ...day.events.map((e) => (e as CalendarEvent).id),
+      ...day.tasks.map((t) => (t as unknown as { id: string }).id),
+    ]);
+  const task = (id: string, dueAt: string | null, allDay = false) => ({ id, dueAt, allDay });
+
   it("puts all-day first, then times in order whatever their offsets", () => {
     const events = [
       ev("nine", "2026-10-26T09:00:00-04:00", "2026-10-26T10:00:00-04:00"),
       ev("eight", "2026-10-26T12:00:00.000Z", "2026-10-26T13:00:00.000Z"),
       ev("birthday", "2026-10-26", "2026-10-27", true),
     ];
-    expect([...events].sort(byStart).map((e) => e.id)).toEqual(["birthday", "eight", "nine"]);
+    expect(on(itemsByDay(days, events, []))).toEqual([["25"], ["26", "birthday", "eight", "nine"], ["27"]]);
+  });
+
+  it("shows an event on every day it covers, and nothing outside the days asked for", () => {
+    const events = [ev("trip", "2026-10-26", "2026-10-30", true), ev("before", "2026-10-20", "2026-10-21", true)];
+    const tasks = [task("late", "2026-10-28T16:00:00.000Z"), task("undated", null)];
+    expect(on(itemsByDay(days, events, tasks))).toEqual([["25"], ["26", "trip"], ["27", "trip"]]);
+  });
+
+  it("keeps an all-day task on its own date for someone west of home", () => {
+    // Home is London; the phone is in New York, where London's midnight is still the day before.
+    setDisplayTimeZone("Europe/London");
+    const tasks = [task("cake", "2026-10-27T00:00:00.000Z", true), task("call", "2026-10-27T00:00:00.000Z")];
+    expect(on(itemsByDay(days, [], tasks))).toEqual([["25"], ["26", "call"], ["27", "cake"]]);
+    setDisplayTimeZone(null);
   });
 });

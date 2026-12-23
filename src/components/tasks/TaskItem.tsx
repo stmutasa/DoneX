@@ -116,8 +116,11 @@ export function TaskItem({
         <span
           className={cn(
             "grid h-[25px] w-[25px] place-items-center rounded-full border-2 transition-colors duration-200",
-            done ? "border-transparent bg-sunrise text-on-accent" : "border-stroke-strong text-transparent",
-            overdue && !done && "border-danger",
+            done
+              ? "border-transparent bg-sunrise text-on-accent"
+              : overdue
+                ? "border-danger text-transparent"
+                : "border-stroke-strong text-transparent",
             popping && "animate-check-pop",
           )}
         >
@@ -129,7 +132,9 @@ export function TaskItem({
         type="button"
         onClick={() => onOpen?.(task)}
         className="min-w-0 flex-1 text-left"
-        aria-label={`Edit ${task.title}`}
+        aria-label={[`Edit ${task.title}`, label, priority > 0 && PRIORITY_META[priority].label]
+          .filter(Boolean)
+          .join(", ")}
       >
         <div className={cn("text-[15px] leading-snug text-ink", done && "task-done-title")}>
           {task.title}

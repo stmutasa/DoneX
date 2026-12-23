@@ -4,6 +4,7 @@
  */
 import "server-only";
 import { googleFetch, isGoogleConnected } from "@/lib/google/oauth";
+import { snippetText } from "@/lib/google/snippet";
 
 const GMAIL_BASE = "https://gmail.googleapis.com/gmail/v1/users/me";
 const QUERY = "in:sent newer_than:1d";
@@ -47,7 +48,7 @@ export async function recentSentDigest(): Promise<string> {
       const message = (await res.json()) as GmailMessage;
       const to = header(message, "To").replace(/<[^>]+>/g, "").trim() || "someone";
       const subject = header(message, "Subject") || "(no subject)";
-      const snippet = (message.snippet ?? "").trim();
+      const snippet = snippetText(message.snippet);
       lines.push(`→ To ${to} · "${subject}"${snippet ? ` — ${snippet}` : ""}`.slice(0, 180));
     }
 

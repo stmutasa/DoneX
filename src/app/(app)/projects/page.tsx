@@ -3,20 +3,17 @@
 import { useCallback, useEffect, useState } from "react";
 import Link from "next/link";
 import useSWR, { useSWRConfig } from "swr";
-import { AnimatePresence, motion } from "framer-motion";
 import { fetcher, keys, matchKey } from "@/lib/api";
 import type { Project, Task } from "@/lib/types";
 import { cn } from "@/lib/utils";
 import { Page } from "@/components/shell/Page";
-import { EmptyState, PageHeader, SectionLabel, SkeletonRows } from "@/components/ui/Misc";
+import { EmptyState, LoadFailed, PageHeader, SectionLabel, SkeletonRows } from "@/components/ui/Misc";
 import { Button } from "@/components/ui/Button";
+import { Presence } from "@/components/ui/Presence";
 import { IconChevronDown, IconChevronRight, IconPlus, IconX } from "@/components/ui/icons";
 import { ProjectSheet } from "@/components/projects/ProjectSheet";
 import { TaskEditor } from "@/components/tasks/TaskEditor";
 import { TaskList } from "@/components/tasks/TaskList";
-
-/** Archived projects included, so they can be found again and restored. */
-const PROJECTS_KEY = `${keys.projects()}?includeArchived=1`;
 
 function ProjectRow({ project }: { project: Project }) {
   return (
@@ -55,7 +52,8 @@ function ProjectRow({ project }: { project: Project }) {
 
 export default function ProjectsPage() {
   const { mutate: globalMutate } = useSWRConfig();
-  const { data, isLoading } = useSWR<{ projects: Project[] }>(PROJECTS_KEY, fetcher);
+  // Archived projects included, so they can be found again and restored.
+  const { data, isLoading, mutate } = useSWR<{ projects: Project[] }>(keys.projects(), fetcher);
   const { data: tagData } = useSWR<{ tags: string[] }>(keys.tags(), fetcher);
   const [creating, setCreating] = useState(false);
   const [archivedOpen, setArchivedOpen] = useState(false);
@@ -73,7 +71,11 @@ export default function ProjectsPage() {
     window.history.replaceState({}, "", url);
   }, []);
 
-  const { data: tagTasks, isLoading: tagLoading } = useSWR<{ tasks: Task[] }>(
+  const {
+    data: tagTasks,
+    isLoading: tagLoading,
+    mutate: mutateTagged,
+  } = useSWR<{ tasks: Task[] }>(
     tag ? keys.tasks({ tag, view: "all" }) : null,
     fetcher,
   );
@@ -97,6 +99,8 @@ export default function ProjectsPage() {
 
       {isLoading ? (
         <SkeletonRows rows={3} />
+      ) : !data ? (
+        <LoadFailed what="your projects" onRetry={() => void mutate()} />
       ) : projects.length === 0 ? (
         <EmptyState
           emoji="📁"
@@ -109,24 +113,18 @@ export default function ProjectsPage() {
           }
         />
       ) : (
-        <ul className="space-y-2">
-          <AnimatePresence initial={false}>
+        <ul className="-mt-2 flow-root">
+          <Presence>
             {projects.map((project) => (
-              <motion.li
-                key={project.id}
-                layout
-                initial={{ opacity: 0, y: 8 }}
-                animate={{ opacity: 1, y: 0 }}
-                exit={{ opacity: 0 }}
-              >
+              <li key={project.id} className="leaves-row mt-2">
                 <ProjectRow project={project} />
-              </motion.li>
+              </li>
             ))}
-          </AnimatePresence>
+          </Presence>
         </ul>
       )}
 
-      {!isLoading && archived.length ? (
+      {archived.length ? (
         <section className="mt-6">
           <button
             type="button"
@@ -188,13 +186,15 @@ export default function ProjectsPage() {
               </div>
               {tagLoading ? (
                 <SkeletonRows rows={2} />
-              ) : (tagTasks?.tasks ?? []).length === 0 ? (
+              ) : !tagTasks ? (
+                <LoadFailed what={`#${tag}`} onRetry={() => void mutateTagged()} />
+              ) : tagTasks.tasks.length === 0 ? (
                 <p className="rounded-2xl border border-stroke bg-elev px-4 py-5 text-center text-[14px] text-muted">
                   Nothing tagged #{tag} right now.
                 </p>
               ) : (
                 <TaskList
-                  tasks={(tagTasks?.tasks ?? []).filter((t) => !t.parentId)}
+                  tasks={tagTasks.tasks.filter((t) => !t.parentId)}
                   projects={allProjects}
                   onOpen={setEditing}
                 />

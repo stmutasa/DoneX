@@ -1,22 +1,24 @@
 import { NextResponse } from "next/server";
 import { requireOwner } from "@/lib/auth";
 import { getTodayEvents } from "@/lib/google/calendar";
-import { isGoogleConnected } from "@/lib/google/oauth";
+import { googleExpired, isGoogleConnected } from "@/lib/google/oauth";
+import { awayOffsetFrom, offsetZone } from "@/lib/trips";
 import type { CalendarEvent } from "@/lib/types";
 
 export const dynamic = "force-dynamic";
 
-export async function GET() {
+export async function GET(req: Request) {
   const gate = await requireOwner();
   if (gate) return gate;
 
-  const connected = isGoogleConnected();
+  let events: CalendarEvent[] = [];
   try {
-    const events: CalendarEvent[] = await getTodayEvents();
-    return NextResponse.json({ events, connected });
+    // Away from home, today is the phone's own.
+    const offset = awayOffsetFrom(req.url);
+    events = await getTodayEvents(offset === null ? undefined : offsetZone(offset));
   } catch (err) {
-    const message = err instanceof Error ? err.message : "Could not load calendar";
     console.error("[calendar] today", err);
-    return NextResponse.json({ events: [], connected, error: message });
   }
+  // Read after asking Google: this may be the very call it turned down.
+  return NextResponse.json({ events, connected: isGoogleConnected(), expired: googleExpired() });
 }

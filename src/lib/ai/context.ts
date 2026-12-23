@@ -1,10 +1,10 @@
 import { TZDate } from "@date-fns/tz";
 import { format } from "date-fns";
 import { projectsRepo, settingsRepo, statsRepo, tasksRepo } from "@/lib/db/repos";
-import { addDaysToDateKey, localDateKey, localTimeKey } from "@/lib/utils";
+import { addDaysToDateKey, isoFromLocal, localDateKey, localTimeKey } from "@/lib/utils";
 import { deadlineLabel, effectivePriority } from "@/lib/deadline";
 import type { CalendarEvent, StatsSummary, Task } from "@/lib/types";
-import { describeDue, instantOf, utcFromLocal } from "@/lib/ai/tools";
+import { describeDue, instantOf } from "@/lib/ai/tools";
 
 const MAX_DIGEST_LINES = 40;
 
@@ -39,8 +39,8 @@ export function taskLine(task: Task, tz: string, projects: Map<string, string>):
 
 export function buildTaskDigest(tz: string, todayKey: string): string {
   const projects = new Map(projectsRepo.list(true).map((p) => [p.id, p.name]));
-  const startOfToday = instantOf(utcFromLocal(todayKey, "00:00", tz));
-  const weekEnd = instantOf(utcFromLocal(addDaysToDateKey(todayKey, 8), "00:00", tz));
+  const startOfToday = instantOf(isoFromLocal(todayKey, "00:00", tz));
+  const weekEnd = instantOf(isoFromLocal(addDaysToDateKey(todayKey, 8), "00:00", tz));
 
   const todayTasks = tasksRepo.list({ view: "today" });
   const todayIds = new Set(todayTasks.map((t) => t.id));
@@ -75,6 +75,23 @@ export function buildTaskDigest(tz: string, todayKey: string): string {
   }
 
   return lines.length > 0 ? lines.join("\n") : "No open tasks.";
+}
+
+/** The most open tasks triage is shown: every item it sorts pays for them. */
+export const MAX_TRIAGE_TASKS = 60;
+
+/**
+ * Every open task, one per line, for telling that something is already on a
+ * list. No ids or sections: triage answers with a title. Undated ones come
+ * last, so they are the first to go when there are too many.
+ */
+export function openTaskTitles(tz: string): string {
+  const open = [...tasksRepo.list({ view: "all" }), ...tasksRepo.list({ space: "joint" })];
+  const dated = open.filter((t) => t.dueAt).sort((a, b) => instantOf(a.dueAt!) - instantOf(b.dueAt!));
+  return [...dated, ...open.filter((t) => !t.dueAt)]
+    .slice(0, MAX_TRIAGE_TASKS)
+    .map((t) => `- ${t.title}${t.dueAt ? ` · due ${describeDue(t.dueAt, t.allDay, tz)}` : ""}`)
+    .join("\n");
 }
 
 export function buildProjectList(): string {

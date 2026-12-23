@@ -3,16 +3,11 @@
  * Date-key arithmetic only, so the answers are the same in any timezone.
  * Pure and client-safe.
  */
-import { addDaysToDateKey, isoWeekKey, localDateKey } from "@/lib/utils";
+import { addDaysToDateKey, isoWeekKey, localDateKey, weekdayOfKey } from "@/lib/utils";
 
 /** ISO week key ("2026-W44") of a local "YYYY-MM-DD" date key. */
 export function weekKeyOfDay(dateKey: string): string {
   return isoWeekKey(new Date(`${dateKey}T12:00:00Z`), "UTC");
-}
-
-function weekdayOf(dateKey: string): number {
-  const [y, m, d] = dateKey.split("-").map(Number);
-  return new Date(Date.UTC(y, m - 1, d)).getUTCDay();
 }
 
 /**
@@ -22,7 +17,7 @@ function weekdayOf(dateKey: string): number {
  * morning.
  */
 export function reviewedWeek(dateKey: string): { weekKey: string; from: string; to: string } {
-  const sunday = addDaysToDateKey(dateKey, -weekdayOf(dateKey));
+  const sunday = addDaysToDateKey(dateKey, -weekdayOfKey(dateKey));
   return { weekKey: weekKeyOfDay(sunday), from: addDaysToDateKey(sunday, -6), to: sunday };
 }
 

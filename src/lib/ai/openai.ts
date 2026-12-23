@@ -1,10 +1,12 @@
 import type { AIProviderKind, ModelInfo } from "@/lib/types";
 import { readUsage, recordAiUsage } from "@/lib/ai/usage";
-import { asArray, asNumber, asRecord, asString, safeJsonParse } from "@/lib/ai/json";
+import { asArray, asNumber, asRecord, asString, extractJsonObject, safeJsonParse } from "@/lib/ai/json";
 import { iterateSse } from "@/lib/ai/sse";
 import { toOpenAiTools } from "@/lib/ai/tools";
 import {
+  CUT_SHORT,
   OUT_OF_TOKENS,
+  REFUSED,
   REASONING_HEADROOM,
   cleanProviderMessage,
   providerError,
@@ -105,6 +107,10 @@ export function mergeToolName(current: string, fragment: string): string {
  */
 const NEEDS_REASONING_NONE = new Set<string>();
 
+/** What is learned about a model holds for the server it runs on: two servers
+ *  can offer one id with different rules. */
+const onServer = (cfg: ProviderConfig): string => `${cfg.baseUrl} ${cfg.model}`;
+
 export function mentionsReasoningEffort(raw: string): boolean {
   return /reasoning_effort/i.test(raw);
 }
@@ -143,13 +149,13 @@ async function stream({
       signal,
     });
 
-  const alreadyDisabled = NEEDS_REASONING_NONE.has(cfg.model);
+  const alreadyDisabled = NEEDS_REASONING_NONE.has(onServer(cfg));
   let res = await send(alreadyDisabled);
 
   if (!res.ok && !alreadyDisabled) {
     const raw = await res.text().catch(() => "");
     if (tools.length > 0 && mentionsReasoningEffort(raw)) {
-      NEEDS_REASONING_NONE.add(cfg.model);
+      NEEDS_REASONING_NONE.add(onServer(cfg));
       res = await send(true);
     } else {
       throw new Error(cleanProviderMessage(res.status, raw));
@@ -162,10 +168,15 @@ async function stream({
   // OpenAI reports usage once, on the last chunk; other servers repeat the
   // running total on many chunks. Either way the last one seen is the call's.
   let usage: unknown = null;
+  let finish: string | null = null;
+  let done = false;
 
   try {
     for await (const msg of iterateSse(res.body)) {
-      if (msg.data === "[DONE]") break;
+      if (msg.data === "[DONE]") {
+        done = true;
+        break;
+      }
       const payload = asRecord(safeJsonParse(msg.data));
       if (!payload) continue;
       if (payload.usage) usage = payload.usage;
@@ -176,6 +187,7 @@ async function stream({
       }
       const choice = asRecord(asArray(payload.choices)[0]);
       if (!choice) continue;
+      finish = asString(choice.finish_reason) ?? finish;
       const delta = asRecord(choice.delta);
       if (!delta) continue;
 
@@ -208,18 +220,29 @@ async function stream({
     if (usage) recordAiUsage({ provider: cfg.kind, model: cfg.model, feature, ...readUsage(usage) });
   }
 
+  // The same rules as Claude's. (finish_reason isn't used to tell whether tools
+  // were asked for: Gemini says "stop" for both.)
+  if (finish === "content_filter") throw new Error(REFUSED);
+  if (!done && !finish) throw new Error(CUT_SHORT);
+  const cutOff = finish === "length";
+
   const toolCalls: LlmToolCall[] = [...calls.entries()]
     .sort((a, b) => a[0] - b[0])
     .filter(([, c]) => c.name.length > 0)
-    .map(([index, c]) => ({
-      id: c.id || `call_${index}`,
-      name: c.name,
-      args: c.args,
-      origin: cfg.kind,
-      ...(c.extra ? { extraContent: c.extra } : {}),
-    }));
+    .map(([index, c], at, all) => {
+      const cut = cutOff && at === all.length - 1;
+      return {
+        id: c.id || `call_${index}`,
+        name: c.name,
+        args: cut ? "{}" : c.args,
+        origin: cfg.kind,
+        ...(cut ? { cut } : {}),
+        ...(c.extra ? { extraContent: c.extra } : {}),
+      };
+    });
 
-  return { text, toolCalls };
+  if (cutOff && !text.trim() && toolCalls.length === 0) throw new Error(OUT_OF_TOKENS);
+  return { text, toolCalls, cutOff };
 }
 
 /**
@@ -241,6 +264,13 @@ export function lowEffortCutsSpend(kind: AIProviderKind, model: string): boolean
   if (kind === "gemini") return GEMINI_EFFORT_ABOVE_LOW.test(id);
   return false;
 }
+
+/**
+ * What a model has refused so far, so each lesson costs one wasted request
+ * per process rather than one per call.
+ */
+const WANTS_COMPLETION_TOKENS = new Set<string>();
+const NO_LOW_EFFORT = new Set<string>();
 
 async function complete({
   cfg,
@@ -265,9 +295,12 @@ async function complete({
   // models that demand max_completion_tokens are the reasoning ones. They all
   // get the headroom, which bills nothing unused; only families whose default
   // effort is higher are asked for low.
-  let tokenField: "max_tokens" | "max_completion_tokens" = "max_tokens";
-  let thinks = cfg.kind === "gemini";
-  let lowEffort = thinks && lowEffortCutsSpend(cfg.kind, cfg.model);
+  let tokenField: "max_tokens" | "max_completion_tokens" = WANTS_COMPLETION_TOKENS.has(onServer(cfg))
+    ? "max_completion_tokens"
+    : "max_tokens";
+  let thinks = cfg.kind === "gemini" || tokenField === "max_completion_tokens";
+  const mayAskLow = !NO_LOW_EFFORT.has(onServer(cfg)) && lowEffortCutsSpend(cfg.kind, cfg.model);
+  let lowEffort = thinks && mayAskLow;
 
   const send = async () =>
     fetch(`${cfg.baseUrl}/chat/completions`, {
@@ -287,11 +320,13 @@ async function complete({
     const raw = await res.text().catch(() => "");
     if (tokenField === "max_tokens" && raw.includes("max_completion_tokens")) {
       // Newer OpenAI reasoning models reject max_tokens and demand the new field.
+      WANTS_COMPLETION_TOKENS.add(onServer(cfg));
       tokenField = "max_completion_tokens";
       thinks = true;
-      lowEffort = lowEffortCutsSpend(cfg.kind, cfg.model);
+      lowEffort = mayAskLow;
     } else if (lowEffort && /reasoning|thinking/i.test(raw)) {
       // A model that can't be told how hard to think still gets the room.
+      NO_LOW_EFFORT.add(onServer(cfg));
       lowEffort = false;
     } else {
       throw new Error(cleanProviderMessage(res.status, raw));
@@ -304,14 +339,19 @@ async function complete({
   recordAiUsage({ provider: cfg.kind, model: cfg.model, feature, ...readUsage(payload?.usage) });
   const choice = asRecord(asArray(payload?.choices)[0]);
   const message = asRecord(choice?.message);
-  const content = asString(message?.content);
-  if (content) return content;
+  const stopped = asString(choice?.finish_reason);
+  // Whatever the filter let through before it stepped in is not an answer, and
+  // read as one it would only be asked for, and paid for, again.
+  if (stopped === "content_filter" || asString(message?.refusal)) throw new Error(REFUSED);
   // Some OpenAI-compatible servers put the text in an array of parts.
-  const parts = asArray(message?.content)
-    .map((p) => asString(asRecord(p)?.text) ?? "")
-    .join("");
-  if (!parts && asString(choice?.finish_reason) === "length") throw new Error(OUT_OF_TOKENS);
-  return parts;
+  const content =
+    asString(message?.content) ??
+    asArray(message?.content)
+      .map((p) => asString(asRecord(p)?.text) ?? "")
+      .join("");
+  // Asked again, it would only run out again: hand it over, unless what there is can be read.
+  if (stopped === "length" && !extractJsonObject(content)) throw new Error(OUT_OF_TOKENS);
+  return content;
 }
 
 // The codex and -pro families are served on the Responses API only, so

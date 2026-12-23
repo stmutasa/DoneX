@@ -6,7 +6,7 @@
 import { NextResponse } from "next/server";
 import { requireSession, sessionRole } from "@/lib/auth";
 import { generateJointDigest } from "@/lib/ai";
-import { sendPushToAll } from "@/lib/push";
+import { sendPushToAll, sentMessage } from "@/lib/push";
 
 export const dynamic = "force-dynamic";
 
@@ -33,6 +33,6 @@ export async function POST() {
     ok: true,
     sent,
     digest,
-    message: sent > 0 ? "Sent to your phone." : "Built it, but no device is signed up for alerts yet.",
+    message: sentMessage(sent, role),
   });
 }

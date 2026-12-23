@@ -4,11 +4,13 @@ import {
   latenessLabel,
   nudgeText,
   nudgesFor,
-  pastDue,
   waitingLines,
   waitingOn,
 } from "@/lib/nudges";
+import { isOverdueIn } from "@/lib/tzLabels";
 import type { Task } from "@/lib/types";
+
+process.env.TZ = "UTC"; // the zone a call that names none falls back to
 
 const NOW = new Date("2026-09-20T18:00:00Z");
 
@@ -38,6 +40,7 @@ const task = (over: Partial<Task> = {}): Task =>
   }) as Task;
 
 const never = () => null;
+const pastDue = (t: Task, now: Date, tz = "UTC") => isOverdueIn(t.dueAt, t.allDay, tz, now);
 
 describe("pastDue", () => {
   it("is late once the moment has gone", () => {
@@ -80,6 +83,15 @@ describe("nudgesFor", () => {
     expect(
       nudgesFor({ tasks: [own], role: "partner", now: NOW, nudgedDueAt: never }),
     ).toEqual([]);
+  });
+
+  it("goes by who did the tagging, not who added the task", () => {
+    const claimed = task({ createdBy: "owner", assignedTo: "partner", assignedBy: "partner" });
+    const passedBack = task({ createdBy: "partner", assignedTo: "partner", assignedBy: "owner" });
+    const tasks = [claimed, passedBack];
+    const theirs = nudgesFor({ tasks, role: "partner", now: NOW, nudgedDueAt: never });
+    expect(theirs.map((i) => i.id)).toEqual([passedBack.id]);
+    expect(waitingOn(tasks, "owner", NOW).map((i) => i.id)).toEqual([passedBack.id]);
   });
 
   it("leaves unclaimed, finished, undated and personal work alone", () => {

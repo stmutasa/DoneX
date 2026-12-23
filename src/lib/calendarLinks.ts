@@ -45,13 +45,13 @@ export function classifyCalendarLink(raw: string): CalendarLinkVerdict {
       return {
         kind: "google-view",
         problem:
-          "That's a link for viewing the calendar in a browser, not a feed DoneX can read. Use the “Secret address in iCal format”, or have her share the calendar with your Google account instead.",
+          "That's a link for viewing the calendar in a browser, not a feed DoneX can read. Use the “Secret address in iCal format”, or have them share the calendar with your Google account instead.",
       };
     }
     return {
       kind: "unknown",
       problem:
-        "That doesn't look like a calendar feed. In Google Calendar → Settings → her calendar → Integrate calendar, copy the “Secret address in iCal format”.",
+        "That doesn't look like a calendar feed. In Google Calendar → Settings → their calendar → Integrate calendar, copy the “Secret address in iCal format”.",
     };
   }
 
@@ -83,12 +83,14 @@ export function classifyCalendarLink(raw: string): CalendarLinkVerdict {
 export function explainFeedFailure(url: string, status: number): string {
   const kind = classifyCalendarLink(url).kind;
   if (status === 404 && kind === "google-public") {
-    return "Google answered “not found” — her calendar isn't public, which is why this link can't work. Use the secret address, or the “Shared with you” option.";
+    return "Google answered “not found” — that calendar isn't public, which is why this link can't work. Use the secret address, or the “Shared with you” option.";
   }
   if (status === 404) return "The calendar host answered “not found” — check the link was copied whole.";
   if (status === 401 || status === 403) {
     return "The calendar host refused the request — this link needs a sign-in, so it isn't a feed DoneX can read.";
   }
   if (status === 0) return "Couldn't reach the calendar host at all — check the link and try again.";
+  if (status === 415) return "The link opened a web page instead of a calendar — it may need a sign-in, or have changed.";
+  if (status === 422) return "The calendar host answered, but its feed has something in it DoneX can't read.";
   return `The calendar host answered HTTP ${status}.`;
 }

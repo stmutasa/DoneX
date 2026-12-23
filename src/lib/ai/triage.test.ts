@@ -4,6 +4,7 @@ import path from "path";
 import { afterAll, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TriageFeedback } from "@/lib/types";
 import type { CompleteArgs, ProviderAdapter, ProviderConfig } from "@/lib/ai/provider";
+import type { Trip } from "@/lib/trips";
 import { distanceLabel, haversineKm, isQuietTime, mapLimit } from "@/lib/utils";
 
 // A throwaway data directory per run, so the real one is never touched.
@@ -35,15 +36,20 @@ vi.mock("@/lib/ai/adapters", async (importOriginal) => {
   };
 });
 
+// Where the owner's calendar says they are.
+const calendar = vi.hoisted(() => ({ trips: [] as Trip[] }));
+vi.mock("@/lib/jointFeeds", () => ({ ownerTrips: async () => ({ trips: calendar.trips, warning: null }) }));
+
 const {
   appendUpdateNote,
   buildFeedbackDigest,
   findUpdateTarget,
   parseLocalDue,
   parseTriageDecision,
-  sweepAutoDismissable,
   triageInboxItem,
 } = await import("@/lib/ai/generate");
+const { MAX_TRIAGE_TASKS } = await import("@/lib/ai/context");
+const { getDb } = await import("@/lib/db");
 const { inboxRepo, settingsRepo, tasksRepo } = await import("@/lib/db/repos");
 
 beforeAll(() => {
@@ -82,10 +88,16 @@ describe("buildFeedbackDigest", () => {
 
   it("caps each side at the given limit", () => {
     const many = Array.from({ length: 12 }, (_, i) => lesson("dismiss_because", `reason ${i}`));
-    const digest = buildFeedbackDigest(many, 3);
+    const digest = buildFeedbackDigest(many, { keep: 3, dismiss: 3 });
     expect(digest).toContain("reason 0");
     expect(digest).toContain("reason 2");
     expect(digest).not.toContain("reason 3");
+  });
+
+  it("never lets a run of dismissals push out what should be kept", () => {
+    const many = Array.from({ length: 40 }, (_, i) => lesson("dismiss_because", `reason ${i}`));
+    const digest = buildFeedbackDigest([...many, lesson("should_have_kept", "the school's emails")]);
+    expect(digest).toContain("the school's emails");
   });
 });
 
@@ -348,6 +360,7 @@ describe("triageInboxItem", () => {
   beforeEach(() => {
     model.calls = [];
     model.answer = () => "{}";
+    calendar.trips = [];
   });
 
   it("sends the rules and the user's context as cacheable shared segments, the item last", async () => {
@@ -364,6 +377,101 @@ describe("triageInboxItem", () => {
     expect(call.shared!.join("\n")).not.toContain("Your order has shipped");
     expect(call.prompt).toContain("Your order has shipped");
     expect(call.prompt).not.toContain("Return JSON exactly like");
+  });
+
+  it("shows the model every open task by name, near or far, without ids", async () => {
+    const far = tasksRepo.create({ title: "Eye test", dueAt: new Date(Date.now() + 20 * 86_400_000).toISOString() });
+    for (let i = 0; i < 12; i++) tasksRepo.create({ title: `Some day ${i}` });
+    tasksRepo.create({ title: "Shared: book the cabin", space: "joint" });
+    const item = email("Your eye test is confirmed");
+    answer({ decision: "duplicate", duplicateOf: "Eye test" });
+    await triageInboxItem(item.id);
+    const context = model.calls[0].shared![1];
+    for (const title of ["Eye test · due", "Some day 11", "Shared: book the cabin"]) expect(context).toContain(title);
+    expect(context).not.toContain(far.id);
+  });
+
+  it("stops at a number of open tasks, since every item pays for them, and drops undated ones first", async () => {
+    getDb().exec("DELETE FROM tasks");
+    tasksRepo.create({ title: "Eye test", dueAt: new Date(Date.now() + 20 * 86_400_000).toISOString() });
+    for (let i = 0; i < MAX_TRIAGE_TASKS; i++) tasksRepo.create({ title: `Some day ${i}` });
+    answer({ decision: "dismiss" });
+    await triageInboxItem(email("Hello").id);
+    const context = model.calls[0].shared![1];
+    expect(context).toContain("Eye test · due");
+    expect(context.match(/^- Some day \d+$/gm)).toHaveLength(MAX_TRIAGE_TASKS - 1);
+  });
+
+  it("says an email is only a preview, and which day words like tomorrow count from", async () => {
+    const mail = inboxRepo.create({ source: "gmail", externalId: `msg-${++seq}`, content: "Can you come tomorrow?", receivedAt: "2026-11-10T02:00:00Z" })!;
+    const text = inboxRepo.create({ source: "sms", content: "Can you come tomorrow?", receivedAt: "not a date" })!;
+    await triageInboxItem(mail.id);
+    await triageInboxItem(text.id);
+    const [asMail, asText] = model.calls.map((c) => c.prompt);
+    expect(asMail).toContain("RECEIVED: Monday 2026-11-09 21:00"); // already Tuesday in UTC
+    expect(asMail).toContain("only the subject and the first lines");
+    expect(asText).not.toContain("first lines");
+    expect(asText).toContain("RECEIVED: not a date");
+    expect(model.calls[0].shared![0]).toMatch(/count from the day it was RECEIVED, never from TODAY/);
+  });
+
+  it("leaves what the user brought back from History for them to settle", async () => {
+    const item = email("Your order has shipped");
+    answer({ decision: "dismiss", reason: "Shipping notice" });
+    expect((await triageInboxItem(item.id)).status).toBe("dismissed");
+    inboxRepo.restore(item.id);
+    const again = await triageInboxItem(item.id);
+    expect(again.status).toBe("new");
+    expect(again.suggestion).toEqual({ action: "ignore", reason: "Shipping notice" }); // said on its card
+  });
+
+  it("leaves it there too when an older version had put it away", async () => {
+    const item = email("Your order has shipped");
+    inboxRepo.resolve(item.id, "dismissed");
+    getDb().prepare("UPDATE inbox_items SET settled_at=NULL WHERE id=?").run(item.id);
+    inboxRepo.restore(item.id);
+    answer({ decision: "dismiss", reason: "Shipping notice" });
+    expect((await triageInboxItem(item.id)).status).toBe("new");
+  });
+
+  it("asks about an hour that falls in a trip to another clock, as nobody can tell which it is on", async () => {
+    calendar.trips = [
+      { start: "2027-01-03T15:00:00Z", end: "2027-01-08T15:00:00Z", destination: "Tokyo", offsetMinutes: 540, legs: [] },
+    ];
+    const task = tasksRepo.create({ title: "Call the plumber", dueAt: "2027-01-05T19:30:00.000Z" });
+    const update = (dueAtLocal: string) =>
+      answer({ decision: "update", update: { taskTitle: "Call the plumber", dueAtLocal, priority: null, note: "" } });
+
+    update("2027-01-05 16:00");
+    const asked = await triageInboxItem(email("Make it 4 instead of 2:30").id);
+    expect(asked.status).toBe("new");
+    expect(asked.suggestion).toMatchObject({ action: "task", reason: "News for “Call the plumber” — due Tue Jan 5 4:00 PM" });
+    expect(tasksRepo.get(task.id)?.dueAt).toBe("2027-01-05T19:30:00.000Z");
+
+    // A day is the same day on both, and after the trip there is only one clock.
+    update("2027-01-07");
+    expect((await triageInboxItem(email("Thursday the 7th then").id)).status).toBe("resolved");
+    update("2027-01-12 16:00");
+    expect((await triageInboxItem(email("The 12th at 4, when you're back").id)).status).toBe("resolved");
+    expect(tasksRepo.get(task.id)?.dueAt).toBe("2027-01-12T21:00:00.000Z");
+  });
+
+  it("writes down what an update replaced", async () => {
+    const task = tasksRepo.create({ title: "Dentist", notes: "Bring the x-rays", dueAt: "2027-01-05T19:30:00.000Z", priority: 2 });
+    const item = email("Your appointment is now January 12 at 9:00.");
+    answer({ decision: "update", update: { taskTitle: "Dentist", dueAtLocal: "2027-01-12 09:00", priority: 3, note: "" } });
+    await triageInboxItem(item.id);
+    const now = tasksRepo.get(task.id)!;
+    expect(now).toMatchObject({ dueAt: "2027-01-12T14:00:00.000Z", priority: 3 });
+    expect(now.notes).toMatch(/^Bring the x-rays\n\nUpdate \(\d{4}-\d{2}-\d{2}\): was due Tue, Jan 5, 2027 at 2:30 PM, priority P2\.$/);
+  });
+
+  it("keeps the time of a task when an email only repeats its day", async () => {
+    const task = tasksRepo.create({ title: "Haircut", dueAt: "2027-01-05T19:30:00.000Z" });
+    const item = email("Reminder: see you on January 5.");
+    answer({ decision: "update", update: { taskTitle: "Haircut", dueAtLocal: "2027-01-05", priority: null, note: "Reminder came" } });
+    await triageInboxItem(item.id);
+    expect(tasksRepo.get(task.id)).toMatchObject({ dueAt: "2027-01-05T19:30:00.000Z", allDay: false });
   });
 
   it("never applies an update to a joint task or copies the owner's mail into it", async () => {
@@ -391,9 +499,6 @@ describe("triageInboxItem", () => {
     const shared = tasksRepo.get(joint.id)!;
     expect(shared.notes).toBe("");
     expect(shared.dueAt).toBe("2026-11-03T20:00:00.000Z");
-    // And the sweep leaves it for the owner.
-    sweepAutoDismissable();
-    expect(inboxRepo.get(item.id)?.status).toBe("new");
   });
 
   it("still applies an update to a personal task straight away", async () => {
@@ -425,7 +530,7 @@ describe("triageInboxItem", () => {
     expect(notes).toContain("Cabinets arrive on the 12th");
   });
 
-  it("keeps an update it can't match in the inbox, out of the sweep's reach", async () => {
+  it("keeps an update it can't match in the inbox", async () => {
     const item = email("Your table for Friday is now at 8pm.");
     answer({
       decision: "update",
@@ -438,9 +543,6 @@ describe("triageInboxItem", () => {
     expect(out.suggestion?.reason).toContain("no open task matches");
     expect(out.suggestion?.task?.title).toBe("Dinner reservation");
     expect(out.suggestion?.task?.dueAt).toBe("2026-11-07T01:00:00.000Z");
-
-    sweepAutoDismissable();
-    expect(inboxRepo.get(item.id)?.status).toBe("new");
   });
 
   it("leaves the user's own resolution alone when the verdict lands after it", async () => {

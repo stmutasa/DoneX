@@ -19,7 +19,7 @@ export function diffDayKeys(fromKey: string, toKey: string): number {
 }
 
 /** Whole local days from now until dueAt. 0 = due today, negative = past. */
-export function daysUntil(dueAt: string, tz: string, now: Date = new Date()): number {
+export function daysUntil(dueAt: string | Date, tz: string, now: Date = new Date()): number {
   return diffDayKeys(localDateKey(now, tz), localDateKey(dueAt, tz));
 }
 
@@ -52,15 +52,6 @@ export function isUrgent(
   now: Date = new Date(),
 ): boolean {
   return !!task.dueAt && daysUntil(task.dueAt, tz, now) <= 1;
-}
-
-/** True when escalation is currently holding this task above its set priority. */
-export function isEscalated(
-  task: Pick<Task, "priority" | "dueAt" | "dueKind">,
-  tz: string,
-  now: Date = new Date(),
-): boolean {
-  return effectivePriority(task, tz, now) > task.priority;
 }
 
 /** Chip label for a deadline task, e.g. "by Fri · 3d left". */

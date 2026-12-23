@@ -12,7 +12,7 @@ vi.mock("@/lib/google/oauth", () => ({
   googleApiError: async (_res: Response, what: string) => new Error(`${what} failed`),
 }));
 
-const { listEventsRange, toCalendarEvent } = await import("@/lib/google/calendar");
+const { getTodayEvents, listEventsRange, toCalendarEvent } = await import("@/lib/google/calendar");
 
 describe("toCalendarEvent", () => {
   it("keeps an all-day event as its bare dates", () => {
@@ -47,10 +47,38 @@ describe("toCalendarEvent", () => {
     expect(e?.endTimeZone).toBe("Europe/London");
   });
 
+  it("drops what you declined, and nothing you might still go to", () => {
+    const shown = (attendees?: { self?: boolean; responseStatus?: string }[]) =>
+      toCalendarEvent({ summary: "Dinner", start: { date: "2026-10-26" }, attendees }) !== null;
+    expect(shown([{ self: true, responseStatus: "declined" }, { responseStatus: "accepted" }])).toBe(false);
+    expect(shown([{ self: true, responseStatus: "accepted" }, { responseStatus: "declined" }])).toBe(true);
+    expect(shown([{ self: true, responseStatus: "tentative" }])).toBe(true);
+    expect(shown([{ self: true, responseStatus: "needsAction" }])).toBe(true);
+    expect(shown()).toBe(true);
+  });
+
   it("drops cancelled and unreadable events", () => {
     expect(toCalendarEvent({ status: "cancelled", start: { date: "2026-10-26" } })).toBeNull();
     expect(toCalendarEvent({ start: { dateTime: "not a time" } })).toBeNull();
     expect(toCalendarEvent({})).toBeNull();
+  });
+});
+
+describe("getTodayEvents", () => {
+  it("is the day on the clock it is asked for, all-day events by their own date", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-23T06:30:00Z")); // the 23rd in New York, 10:30 PM on the 22nd in Los Angeles
+    const allDay = (id: string, date: string, end: string) => ({ id, start: { date }, end: { date: end } });
+    const dinner = { id: "dinner", start: { dateTime: "2026-12-22T19:00:00-08:00" }, end: { dateTime: "2026-12-22T21:00:00-08:00" } };
+    // Google answers with every all-day event those hours touch.
+    const items = [allDay("22nd", "2026-12-22", "2026-12-23"), allDay("23rd", "2026-12-23", "2026-12-24"), dinner];
+    googleFetch.mockImplementation(async () => new Response(JSON.stringify({ items })));
+
+    expect((await getTodayEvents("-08:00")).map((e) => e.id)).toEqual(["22nd", "dinner"]);
+    const asked = new URL(googleFetch.mock.lastCall![0] as string).searchParams;
+    expect([asked.get("timeMin"), asked.get("timeMax")]).toEqual(["2026-12-22T08:00:00.000Z", "2026-12-23T08:00:00.000Z"]);
+    expect((await getTodayEvents()).map((e) => e.id)).toContain("23rd");
+    vi.useRealTimers();
   });
 });
 

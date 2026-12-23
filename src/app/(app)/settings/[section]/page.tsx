@@ -7,7 +7,7 @@ import useSWR from "swr";
 import { fetcher, keys } from "@/lib/api";
 import type { MaskedSettings } from "@/lib/types";
 import { Page } from "@/components/shell/Page";
-import { Skeleton } from "@/components/ui/Misc";
+import { LoadFailed, Skeleton } from "@/components/ui/Misc";
 import { IconChevronLeft } from "@/components/ui/icons";
 import { findSection } from "@/components/settings/registry";
 
@@ -16,7 +16,7 @@ export default function SettingsSectionPage() {
   const params = useParams<{ section: string }>();
   const router = useRouter();
   const section = findSection(params?.section ?? "");
-  const { data: settings, isLoading, mutate } = useSWR<MaskedSettings>(keys.settings(), fetcher);
+  const { data: settings, error, mutate } = useSWR<MaskedSettings>(keys.settings(), fetcher);
 
   useEffect(() => {
     if (!section) router.replace("/settings");
@@ -33,7 +33,9 @@ export default function SettingsSectionPage() {
         <IconChevronLeft className="h-4 w-4" /> Settings
       </Link>
 
-      {isLoading || !settings ? (
+      {!settings && error ? (
+        <LoadFailed what="your settings" onRetry={() => void mutate()} />
+      ) : !settings ? (
         <Skeleton className="h-64 w-full rounded-2xl" />
       ) : (
         section.render(settings, mutate)

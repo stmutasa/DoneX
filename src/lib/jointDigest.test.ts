@@ -42,16 +42,16 @@ const task = (over: Partial<Task> = {}): Task =>
 describe("tasksForPerson", () => {
   const tasks = [
     task({ title: "mine", assignedTo: "owner" }),
-    task({ title: "hers", assignedTo: "partner" }),
+    task({ title: "theirs", assignedTo: "partner" }),
     task({ title: "either of us", assignedTo: null }),
   ];
 
-  it("gives the owner their own and the unclaimed, never hers", () => {
+  it("gives the owner their own and the unclaimed, never the partner's", () => {
     expect(tasksForPerson(tasks, "owner").map((t) => t.title)).toEqual(["mine", "either of us"]);
   });
 
-  it("gives the partner hers and the unclaimed, never his", () => {
-    expect(tasksForPerson(tasks, "partner").map((t) => t.title)).toEqual(["hers", "either of us"]);
+  it("gives the partner their own and the unclaimed, never the owner's", () => {
+    expect(tasksForPerson(tasks, "partner").map((t) => t.title)).toEqual(["theirs", "either of us"]);
   });
 
   it("leaves out finished work", () => {
@@ -74,7 +74,7 @@ describe("splitForDigest", () => {
     const { mine, ours } = splitForDigest(
       [
         task({ title: "mine", assignedTo: "owner" }),
-        task({ title: "hers", assignedTo: "partner" }),
+        task({ title: "theirs", assignedTo: "partner" }),
         task({ title: "shared", assignedTo: null }),
       ],
       "owner",
@@ -258,6 +258,14 @@ describe("digestLines in the user's timezone", () => {
     const lateEvening = new Date("2026-10-28T00:30:00Z"); // 8:30 PM EDT, already Wednesday in UTC
     expect(digestLines([today], TZ, lateEvening)).toEqual(["- recycling out (Today)"]);
     expect(digestLines([today], TZ, EVENING)).toEqual(["- recycling out (Today)"]);
+  });
+
+  it("says how many a long list leaves out, and only then", () => {
+    const jobs = (n: number) => Array.from({ length: n }, (_, i) => task({ title: `job ${i + 1}` }));
+    expect(digestLines(jobs(20), TZ, MORNING).at(-1)).toBe("- job 20");
+    const long = digestLines(jobs(23), TZ, MORNING);
+    expect(long).toHaveLength(21);
+    expect(long.at(-1)).toBe("- …and 3 more");
   });
 
   it("does mark yesterday's all-day task overdue", () => {

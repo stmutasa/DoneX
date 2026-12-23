@@ -8,7 +8,7 @@ import {
   resolveOrigin,
 } from "@/lib/google/oauth";
 import { settingsRepo } from "@/lib/db/repos";
-import { lastScanState, scanGmail } from "@/lib/google/gmail";
+import { forgetLastScan, lastScanState, scanGmail } from "@/lib/google/gmail";
 
 export const dynamic = "force-dynamic";
 
@@ -64,6 +64,7 @@ export async function GET(request: NextRequest) {
   // to an hour for the next scheduler tick.
   const firstConnect = !settingsRepo.getKV(CONNECTED_BEFORE_KEY) && !lastScanState().at;
   settingsRepo.setKV(CONNECTED_BEFORE_KEY, "1");
+  forgetLastScan();
   if (firstConnect) settingsRepo.updateApp({ google: { gmailScanEnabled: true } });
   if (settingsRepo.getApp().google.gmailScanEnabled) {
     scanGmail().catch((err) => console.error("[google callback] initial scan", err));

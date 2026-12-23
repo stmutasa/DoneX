@@ -60,7 +60,7 @@ export function TriageLessonsSection() {
               <span
                 className={
                   lesson.kind === "should_have_kept"
-                    ? "mt-1 inline-block rounded-full bg-ok/12 px-2 py-0.5 text-[11px] font-semibold text-ok"
+                    ? "mt-1 inline-block rounded-full bg-ok/15 px-2 py-0.5 text-[11px] font-semibold text-ok"
                     : "mt-1 inline-block rounded-full bg-accent-soft px-2 py-0.5 text-[11px] font-semibold text-accent"
                 }
               >

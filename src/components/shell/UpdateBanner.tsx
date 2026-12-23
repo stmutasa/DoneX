@@ -1,8 +1,8 @@
 "use client";
 
 import { useCallback, useEffect, useState } from "react";
-import { AnimatePresence, motion } from "framer-motion";
 import { Button } from "@/components/ui/Button";
+import { Presence } from "@/components/ui/Presence";
 import { applyUpdate, isUpdateAvailable } from "@/lib/version";
 
 const CHECK_EVERY_MS = 5 * 60_000;
@@ -47,14 +47,10 @@ export function UpdateBanner() {
   };
 
   return (
-    <AnimatePresence>
+    <Presence>
       {available ? (
-        <motion.div
-          initial={{ opacity: 0, y: -16 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -16 }}
-          transition={{ type: "spring", stiffness: 420, damping: 34 }}
-          className="fixed inset-x-0 top-0 z-[95] flex justify-center px-3 pt-[calc(0.5rem+env(safe-area-inset-top,0px))]"
+        <div
+          className="fixed inset-x-0 top-0 z-[95] flex justify-center px-3 pt-[calc(0.5rem+env(safe-area-inset-top,0px))] [--arrive-from:-16px]"
           role="status"
         >
           <div className="flex w-full max-w-md items-center gap-3 rounded-2xl border border-stroke bg-elev/95 px-4 py-3 shadow-lift backdrop-blur">
@@ -71,8 +67,8 @@ export function UpdateBanner() {
               Refresh
             </Button>
           </div>
-        </motion.div>
+        </div>
       ) : null}
-    </AnimatePresence>
+    </Presence>
   );
 }

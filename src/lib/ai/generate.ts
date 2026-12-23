@@ -12,9 +12,12 @@ import {
   tasksRepo,
 } from "@/lib/db/repos";
 import { getDb } from "@/lib/db";
-import { addDaysToDateKey, clamp, isoFromLocal, localDateKey, localTimeKey, nowIso } from "@/lib/utils";
-import { deadlineLabel, effectivePriority } from "@/lib/deadline";
+import { addDaysToDateKey, clamp, isoFromLocal, localDateKey, localTimeKey, mapLimit, nowIso } from "@/lib/utils";
+import { effectivePriority } from "@/lib/deadline";
 import { composeInboxNotes } from "@/lib/inboxNotes";
+import { weekRange } from "@/lib/reviewWeek";
+import { eventsOnDate } from "@/lib/calendarDays";
+import { activeTrip, offsetZone, tripZone } from "@/lib/trips";
 import {
   normalizeLocalDue,
   readBasis,
@@ -31,19 +34,21 @@ import {
 import {
   contextLines,
   fallbackWeekAhead,
+  unreadLine,
   weekAheadContext,
   worthSending,
+  type WeekCalendar,
 } from "@/lib/weekAhead";
 import type { AiFeature } from "@/lib/ai/usage";
 import type {
   Briefing,
-  CalendarEvent,
   TaskDraft,
   InboxItem,
   InboxSuggestion,
   Priority,
   SessionRole,
   Task,
+  TaskPatch,
   TriageFeedback,
   WeeklyReview,
 } from "@/lib/types";
@@ -52,13 +57,14 @@ import { aiConfigured, callWithFailover } from "@/lib/ai/adapters";
 import {
   buildAssistantContext,
   buildCalendarList,
-  buildTaskDigest,
+  openTaskTitles,
   safeEventsBetween,
+  taskLine,
   type AssistantContext,
 } from "@/lib/ai/context";
 import { asArray, asNumber, asRecord, asString, asStringArray, extractJsonObject } from "@/lib/ai/json";
-import { CALL_TIMEOUT_MS, describeCallError } from "@/lib/ai/provider";
-import { describeDue, instantOf, utcFromLocal } from "@/lib/ai/tools";
+import { CALL_TIMEOUT_MS, NOT_JSON, describeCallError, mayCost } from "@/lib/ai/provider";
+import { describeDue, instantOf } from "@/lib/ai/tools";
 import {
   JSON_SYSTEM,
   breakdownPrompt,
@@ -76,6 +82,7 @@ async function jsonCall(
   feature: AiFeature = "other",
   /** stable text shared across calls, sent ahead of `prompt` so it can be cached */
   shared?: string[],
+  cacheShared?: boolean,
 ): Promise<Record<string, unknown>> {
   // Wrapped in failover: a dead key, a rate limit or a model that simply
   // cannot produce JSON all hand off to the standby provider.
@@ -85,6 +92,7 @@ async function jsonCall(
         cfg,
         system: JSON_SYSTEM,
         shared,
+        cacheShared,
         prompt: text,
         maxTokens,
         feature,
@@ -110,7 +118,7 @@ async function jsonCall(
     console.error(
       `[ai] unparseable JSON reply (${raw.length} chars): ${raw.slice(0, 400)}`,
     );
-    throw new Error("The model did not return valid JSON.");
+    throw new Error(NOT_JSON);
   });
 }
 
@@ -118,58 +126,41 @@ function digestLines(tasks: Task[], tz: string, limit: number): string {
   const projects = new Map(projectsRepo.list(true).map((p) => [p.id, p.name]));
   return tasks
     .slice(0, limit)
-    .map((t) => {
-      const bits = [`- ${t.id} · ${t.title}`];
-      if (t.dueAt) {
-        bits.push(
-          t.dueKind === "by"
-            ? deadlineLabel(t.dueAt, tz)
-            : `due ${describeDue(t.dueAt, t.allDay, tz)}`
-        );
-      }
-      const p = effectivePriority(t, tz);
-      if (p > 0) bits.push(`P${4 - p}${p > t.priority ? " (escalated)" : ""}`);
-      const project = t.projectId ? projects.get(t.projectId) : null;
-      if (project) bits.push(project);
-      return bits.join(" · ");
-    })
+    .map((t) => taskLine({ ...t, tags: [] }, tz, projects))
     .join("\n");
 }
 
 // ── Briefing ───────────────────────────────────────────────────────────────
 
-/** "+09:00" for 540: a fixed-offset zone the date helpers accept. */
-export function offsetZone(offsetMinutes: number): string {
-  const sign = offsetMinutes < 0 ? "-" : "+";
-  const abs = Math.abs(Math.round(offsetMinutes));
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${sign}${pad(Math.floor(abs / 60))}:${pad(abs % 60)}`;
-}
+/** "Tuesday", for a "YYYY-MM-DD" key. */
+const weekdayName = (key: string): string => format(new TZDate(new Date(`${key}T12:00:00Z`), "UTC"), "EEEE");
+
+/** A task as it reads on the clock in `tz`. An all-day one belongs to the
+ *  calendar date it was set for at home, so it keeps that date wherever the
+ *  user wakes up rather than sliding a day with the offset. */
+const onClock = (t: Task, tz: string, homeTz: string): Task =>
+  t.allDay && t.dueAt && tz !== homeTz
+    ? { ...t, dueAt: isoFromLocal(localDateKey(t.dueAt, homeTz), "00:00", tz) }
+    : t;
 
 /**
  * The tasks a briefing for `dateLocal` covers, on the clock it is read on
- * (`tz`): what Today would show that day, overdue first. All-day tasks belong
- * to the calendar date they were set for at home, so they keep that date
- * wherever the user wakes up rather than sliding a day with the offset.
+ * (`tz`): what Today would show that day, overdue first.
  */
 export function briefingTasks(
   open: Task[],
   opts: { dateLocal: string; tz: string; homeTz: string; now?: Date },
 ): { overdue: Task[]; dueToday: Task[] } {
   const { dateLocal, tz, homeTz, now = new Date() } = opts;
-  const onClock = (t: Task): Task =>
-    t.allDay && t.dueAt && tz !== homeTz
-      ? { ...t, dueAt: utcFromLocal(localDateKey(t.dueAt, homeTz), "00:00", tz) }
-      : t;
-  const startOfDay = instantOf(utcFromLocal(dateLocal, "00:00", tz));
-  const startOfTomorrow = instantOf(utcFromLocal(addDaysToDateKey(dateLocal, 1), "00:00", tz));
-  const startOfDayAfter = instantOf(utcFromLocal(addDaysToDateKey(dateLocal, 2), "00:00", tz));
+  const startOfDay = instantOf(isoFromLocal(dateLocal, "00:00", tz));
+  const startOfTomorrow = instantOf(isoFromLocal(addDaysToDateKey(dateLocal, 1), "00:00", tz));
+  const startOfDayAfter = instantOf(isoFromLocal(addDaysToDateKey(dateLocal, 2), "00:00", tz));
   const isOverdue = (t: Task): boolean => t.dueAt !== null && instantOf(t.dueAt) < startOfDay;
 
   // Mirrors what Today actually shows: due by the end of the day, plus live
   // deadlines; project work stays on its own tab unless it lands within a day.
   const today = open
-    .map(onClock)
+    .map((t) => onClock(t, tz, homeTz))
     .filter((t) => t.status === "open" && !t.parentId && t.dueAt !== null)
     .filter((t) => instantOf(t.dueAt!) < startOfTomorrow || t.dueKind === "by")
     .filter((t) => !t.projectId || instantOf(t.dueAt!) < startOfDayAfter);
@@ -181,33 +172,55 @@ export function briefingTasks(
   return { overdue: today.filter(isOverdue), dueToday: today.filter((t) => !isOverdue(t)) };
 }
 
-/**
- * The events that belong to `dateLocal`. A day's window in another zone
- * overlaps the neighbouring home day, but an all-day event belongs to its own
- * calendar date (start inclusive, end exclusive), like an all-day task.
- */
-export function eventsOnDate(events: CalendarEvent[], dateLocal: string): CalendarEvent[] {
-  return events.filter((e) => {
-    if (!e.allDay) return true;
-    const start = e.start.slice(0, 10);
-    const end = e.end.slice(0, 10) > start ? e.end.slice(0, 10) : addDaysToDateKey(start, 1);
-    return start <= dateLocal && dateLocal < end;
-  });
+interface BriefingOpts {
+  force?: boolean;
+  /** minutes east of UTC where the user is waking up, while travelling */
+  awayOffsetMinutes?: number | null;
 }
 
-export async function generateBriefing(
-  dateLocal: string,
-  opts: {
-    force?: boolean;
-    /** minutes east of UTC where the user is waking up, while travelling */
-    awayOffsetMinutes?: number | null;
-  } = {}
-): Promise<Briefing> {
-  if (!opts.force) {
-    const cached = briefingsRepo.get(dateLocal);
-    if (cached) return cached;
-  }
+// One briefing a day at a time: a reload, a second device or the morning job
+// shares the one being written. On globalThis so the scheduler and the route
+// see the same one.
+interface BriefingWork {
+  writing: Map<string, Promise<Briefing>>;
+  /** the last one that was paid for and didn't work, whoever asked for it */
+  failed: { at: number; message: string } | null;
+}
+const briefingGlobal = globalThis as unknown as { __donexBriefings?: BriefingWork };
+const briefings = (briefingGlobal.__donexBriefings ??= { writing: new Map(), failed: null });
 
+/** Today asks for the briefing on every visit: after a try that cost something
+ *  and gave nothing, visits leave it alone this long. Refresh always tries. */
+const BRIEFING_RETRY_MS = 15 * 60_000;
+
+/** Why the last paid try failed, while it is too soon for a visit to try again. */
+export function briefingFailure(): string | null {
+  const { failed } = briefings;
+  return failed && Date.now() - failed.at < BRIEFING_RETRY_MS ? failed.message : null;
+}
+
+export function generateBriefing(dateLocal: string, opts: BriefingOpts = {}): Promise<Briefing> {
+  // The saved one first, so a visit never waits for a rewrite under way.
+  const saved = opts.force ? null : briefingsRepo.get(dateLocal);
+  if (saved) return Promise.resolve(saved);
+  const running = briefings.writing.get(dateLocal);
+  if (running) return running;
+  const job = writeBriefing(dateLocal, opts)
+    .then((briefing) => {
+      briefings.failed = null;
+      return briefing;
+    })
+    .catch((err: unknown) => {
+      const message = err instanceof Error ? err.message : "";
+      if (mayCost(message)) briefings.failed = { at: Date.now(), message };
+      throw err;
+    })
+    .finally(() => briefings.writing.delete(dateLocal));
+  briefings.writing.set(dateLocal, job);
+  return job;
+}
+
+async function writeBriefing(dateLocal: string, opts: BriefingOpts): Promise<Briefing> {
   const home = await buildAssistantContext();
   const homeTz = home.tz;
   // The briefing reads the clock it is sent on: the destination's while
@@ -231,14 +244,14 @@ export async function generateBriefing(
           ...home,
           tz,
           todayKey: dateLocal,
-          weekday: format(new TZDate(new Date(`${dateLocal}T12:00:00Z`), "UTC"), "EEEE"),
+          weekday: weekdayName(dateLocal),
           dateLabel: format(new TZDate(new Date(`${dateLocal}T12:00:00Z`), "UTC"), "EEEE, d MMMM yyyy"),
           timeLabel: localTimeKey(now, tz),
           calendarList: buildCalendarList(
             eventsOnDate(
               await safeEventsBetween(
-                utcFromLocal(dateLocal, "00:00", tz),
-                utcFromLocal(addDaysToDateKey(dateLocal, 1), "00:00", tz),
+                isoFromLocal(dateLocal, "00:00", tz),
+                isoFromLocal(addDaysToDateKey(dateLocal, 1), "00:00", tz),
               ),
               dateLocal,
             ),
@@ -295,19 +308,6 @@ function countCreatedBetween(fromIso: string, toIso: string): number {
   return row.c;
 }
 
-/** Monday…Sunday date keys for an ISO week key like "2026-W32". */
-export function isoWeekRange(weekKey: string): { from: string; to: string } {
-  const match = /^(\d{4})-W(\d{1,2})$/.exec(weekKey.trim());
-  const year = match ? Number(match[1]) : new Date().getUTCFullYear();
-  const week = match ? clamp(Number(match[2]), 1, 53) : 1;
-  const jan4 = new Date(Date.UTC(year, 0, 4));
-  const isoDow = (jan4.getUTCDay() + 6) % 7; // Monday = 0
-  const week1Monday = jan4.getTime() - isoDow * 86_400_000;
-  const monday = new Date(week1Monday + (week - 1) * 7 * 86_400_000);
-  const sunday = new Date(monday.getTime() + 6 * 86_400_000);
-  return { from: monday.toISOString().slice(0, 10), to: sunday.toISOString().slice(0, 10) };
-}
-
 export async function generateWeeklyReview(
   weekKey: string,
   opts: { force?: boolean } = {}
@@ -318,7 +318,9 @@ export async function generateWeeklyReview(
   }
 
   const tz = settingsRepo.getApp().tz;
-  const { from, to } = isoWeekRange(weekKey);
+  const range = weekRange(weekKey);
+  if (!range) throw new Error(`Not a week: ${weekKey}`);
+  const { from, to } = range;
   const completions = completionsRepo.listRange(from, to);
   const byDay = completionsRepo.countsByDay(from, to);
   const stats = statsRepo.summary();
@@ -330,7 +332,7 @@ export async function generateWeeklyReview(
   );
 
   const perDayLines: string[] = [];
-  let computedBest: string | null = null;
+  let bestDay: string | null = null;
   let bestCount = 0;
   for (let i = 0; i < 7; i++) {
     const key = addDaysToDateKey(from, i);
@@ -339,7 +341,7 @@ export async function generateWeeklyReview(
     perDayLines.push(`- ${key} (${label}): ${done}`);
     if (done > bestCount) {
       bestCount = done;
-      computedBest = key;
+      bestDay = key;
     }
   }
 
@@ -363,11 +365,6 @@ export async function generateWeeklyReview(
     1000,
     "review",
   );
-
-  const modelBest = asString(payload.bestDay)?.trim() ?? "";
-  const bestDay = /^\d{4}-\d{2}-\d{2}$/.test(modelBest) && modelBest >= from && modelBest <= to
-    ? modelBest
-    : computedBest;
 
   const review: WeeklyReview = {
     weekKey,
@@ -481,8 +478,8 @@ export function parseLocalDue(raw: unknown, tz: string): { dueAt: string | null;
   if (local) {
     const [date, time] = local.split(" ");
     return time
-      ? { dueAt: utcFromLocal(date, time, tz), allDay: false }
-      : { dueAt: utcFromLocal(date, "00:00", tz), allDay: true };
+      ? { dueAt: isoFromLocal(date, time, tz), allDay: false }
+      : { dueAt: isoFromLocal(date, "00:00", tz), allDay: true };
   }
   const parsed = new Date(value);
   if (Number.isNaN(parsed.getTime())) return { dueAt: null, allDay: false };
@@ -599,15 +596,20 @@ async function safeWeatherLine(tz: string): Promise<string> {
   }
 }
 
+/** How many of the newest lessons of each kind triage is told, with every item
+ *  it sorts. "Keep" ones get more room: missing one of those is what loses something. */
+const LESSONS = { keep: 12, dismiss: 8 };
+
 /**
  * The user's corrections, formatted for the triage prompt. Pure so it can be
- * unit-tested; newest lessons first, capped per side.
+ * unit-tested; newest lessons first, capped per side so that many of one kind
+ * never push out the other.
  */
-export function buildFeedbackDigest(entries: TriageFeedback[], perSide = 8): string {
+export function buildFeedbackDigest(entries: TriageFeedback[], caps = LESSONS): string {
   const line = (f: TriageFeedback) =>
     `- "${f.reason}" (about: "${f.content.slice(0, 70)}"${f.fromLabel ? ` from ${f.fromLabel}` : ""})`;
-  const kept = entries.filter((f) => f.kind === "should_have_kept").slice(0, perSide);
-  const dismissed = entries.filter((f) => f.kind === "dismiss_because").slice(0, perSide);
+  const kept = entries.filter((f) => f.kind === "should_have_kept").slice(0, caps.keep);
+  const dismissed = entries.filter((f) => f.kind === "dismiss_because").slice(0, caps.dismiss);
   if (kept.length === 0 && dismissed.length === 0) return "";
   const parts: string[] = [];
   if (kept.length) {
@@ -637,6 +639,11 @@ async function safeSentDigest(): Promise<string> {
 export function appendUpdateNote(existing: string, addition: string, todayKey: string): string {
   const stamp = `Update (${todayKey}): ${addition.trim()}`.slice(0, 300);
   return existing.trim() ? `${existing.trimEnd()}\n\n${stamp}` : stamp;
+}
+
+/** "Tue, Jan 5, 2027 at 2:30 PM": a date as it will still read next month. */
+function exactDue(iso: string, allDay: boolean, tz: string): string {
+  return format(new TZDate(new Date(iso), tz), allDay ? "EEE, MMM d, yyyy" : "EEE, MMM d, yyyy 'at' h:mm a");
 }
 
 /** Titles as a model echoes them back: case, spacing, quotes and a trailing
@@ -685,29 +692,25 @@ export function viewpointNames(
 }
 
 /**
- * Triage decides AND acts: clearly-irrelevant or already-tracked GMAIL items
- * are dismissed on the spot; items carrying NEW info about an open task update
- * that task directly. The verdict is stored first, so History always shows
- * why. Items the user captured themselves (sms/quick) are never auto-closed
- * without an action being taken — a dismiss verdict just becomes an "ignore"
- * suggestion they can act on.
- */
-/**
  * The morning digest of the shared list for one person. Only what they should
  * hear about reaches the model — the other person's tasks never leave the
  * filter in jointDigest.ts.
  */
-export async function generateJointDigest(role: SessionRole): Promise<string> {
+export async function generateJointDigest(
+  role: SessionRole,
+  /** the day it is sent for and the zone it is read in; home's, now, when omitted */
+  on: { dateLocal?: string; tz?: string } = {},
+): Promise<string> {
   const settings = settingsRepo.getApp();
-  const tz = settings.tz;
+  const tz = on.tz ?? settings.tz;
   const now = new Date();
-  const todayKey = localDateKey(now, tz);
+  const todayKey = on.dateLocal ?? localDateKey(now, tz);
 
   const joint = tasksRepo.list({ space: "joint" });
-  const { mine, ours } = splitForDigest(joint, role);
+  const { mine, ours } = splitForDigest(joint.map((t) => onClock(t, tz, settings.tz)), role);
   // Their own asks of the other person, gone past due — theirs to know about,
   // and the reason the other person only ever hears one nudge.
-  const waiting = waitingOn(joint, role, now, tz);
+  const waiting = waitingOn(joint, role, now, settings.tz);
   if (mine.length === 0 && ours.length === 0 && waiting.length === 0) return "";
 
   const { personName, partnerName } = viewpointNames(settings.joint, role);
@@ -721,7 +724,7 @@ export async function generateJointDigest(role: SessionRole): Promise<string> {
         personName,
         partnerName,
         todayKey,
-        weekday: format(new TZDate(now, tz), "EEEE"),
+        weekday: weekdayName(todayKey),
         tz,
         mine: digestLinesFor(mine, tz, now).join("\n"),
         ours: digestLinesFor(ours, tz, now).join("\n"),
@@ -742,15 +745,17 @@ export async function generateJointDigest(role: SessionRole): Promise<string> {
  * The Sunday week-ahead for one person. Same privacy rule as the daily
  * digest: the other person's tasks never reach the model, only their count.
  */
-export async function generateWeekAhead(
-  role: SessionRole,
-  events: CalendarEvent[],
-  weekOf: string,
-): Promise<string> {
+export async function generateWeekAhead(role: SessionRole, week: WeekCalendar): Promise<string> {
   const settings = settingsRepo.getApp();
   const tz = settings.tz;
 
-  const ctx = weekAheadContext({ tasks: tasksRepo.list({ space: "joint" }), events, role, tz });
+  const ctx = weekAheadContext({
+    tasks: tasksRepo.list({ space: "joint" }),
+    events: week.events,
+    unread: week.unread,
+    role,
+    tz,
+  });
   if (!worthSending(ctx)) return "";
 
   const { personName, partnerName } = viewpointNames(settings.joint, role);
@@ -759,16 +764,15 @@ export async function generateWeekAhead(
   if (!aiConfigured()) return fallback;
 
   try {
-    const lines = contextLines(ctx);
+    const lines = contextLines(ctx, partnerName);
     const payload = await jsonCall(
       weekAheadPrompt({
         personName,
         partnerName,
-        weekOf,
+        weekOf: week.weekOf,
         tz,
-        mine: lines.mine,
-        ours: lines.ours,
-        events: lines.events,
+        ...lines,
+        unread: unreadLine(week.unread, role, partnerName),
         theirCount: ctx.theirCount,
       }),
       500,
@@ -788,15 +792,47 @@ export async function generateWeekAhead(
 const triageGlobal = globalThis as unknown as { __donexTriageInFlight?: Map<string, Promise<InboxItem>> };
 const triageInFlight = (triageGlobal.__donexTriageInFlight ??= new Map<string, Promise<InboxItem>>());
 
-export function triageInboxItem(id: string): Promise<InboxItem> {
+/**
+ * Triage a batch. The first item goes alone: what it puts in the provider's
+ * cache can be read only once its reply has begun, so two sent together both
+ * pay to write the same rules. An item on its own shares with nobody, so it
+ * isn't marked for caching at all.
+ */
+export async function triageItems(ids: string[]): Promise<PromiseSettledResult<InboxItem>[]> {
+  const shares = ids.length > 1;
+  const first = await mapLimit(ids.slice(0, 1), 1, (id) => triageInboxItem(id, shares));
+  const rest = await mapLimit(ids.slice(1), 2, (id) => triageInboxItem(id, shares));
+  return [...first, ...rest];
+}
+
+export function triageInboxItem(id: string, cacheShared = true): Promise<InboxItem> {
   const running = triageInFlight.get(id);
   if (running) return running;
-  const job = triageOnce(id).finally(() => triageInFlight.delete(id));
+  const job = triageOnce(id, cacheShared).finally(() => triageInFlight.delete(id));
   triageInFlight.set(id, job);
   return job;
 }
 
-async function triageOnce(id: string): Promise<InboxItem> {
+/** On a trip by then, going by the calendar, at a place where the clock isn't
+ *  home's: nobody can tell which of the two an hour in a message is on. */
+async function onAnotherClock(then: Date): Promise<boolean> {
+  const settings = settingsRepo.getApp();
+  // Loaded when it is needed: the reader of calendar files comes with it.
+  const { ownerTrips } = await import("@/lib/jointFeeds");
+  const { trips } = await ownerTrips(settings).catch(() => ({ trips: [] }));
+  const there = tripZone(activeTrip(trips, then));
+  return !!there && localTimeKey(then, there) !== localTimeKey(then, settings.tz);
+}
+
+/**
+ * Triage decides AND acts: clearly-irrelevant or already-tracked GMAIL items
+ * are dismissed on the spot; items carrying NEW info about an open task update
+ * that task directly. The verdict is stored first, so History always shows
+ * why. Items the user captured themselves (sms/quick) are never auto-closed
+ * without an action being taken — a dismiss verdict just becomes an "ignore"
+ * suggestion they can act on.
+ */
+async function triageOnce(id: string, cacheShared: boolean): Promise<InboxItem> {
   const item = inboxRepo.get(id);
   if (!item) throw new Error("Inbox item not found");
   // Only untriaged items are worth a model call. A run that lags behind
@@ -817,15 +853,19 @@ async function triageOnce(id: string): Promise<InboxItem> {
     todayKey,
     weekday: format(new TZDate(now, tz), "EEEE"),
     tz,
-    openTasksDigest: buildTaskDigest(tz, todayKey),
+    openTasks: openTaskTitles(tz),
     projectNames: projects.map((p) => p.name),
     tags: tasksRepo.allTags().slice(0, 20),
     sentDigest: await safeSentDigest(),
-    feedbackDigest: buildFeedbackDigest(feedbackRepo.list(30)),
+    feedbackDigest: buildFeedbackDigest(feedbackRepo.list()),
   });
   // The rules and the user's context are shared by every item in a run, so
   // they ride ahead of the item where the provider can serve them from cache.
-  const payload = await jsonCall(parts.item, 900, "triage", [parts.instructions, parts.context]);
+  const payload = await jsonCall(parts.item, 900, "triage", [parts.instructions, parts.context], cacheShared);
+
+  const parsed = parseTriageDecision(payload, item.content);
+  const newDue = parsed.update && parseLocalDue(parsed.update.dueAtLocal, tz).dueAt;
+  const unsureHour = !!newDue && (await onAnotherClock(new Date(newDue)));
 
   // The call can take a minute. If the user acted on the item meanwhile, or
   // another run got to it first, that outcome stands. Everything from here on
@@ -833,46 +873,39 @@ async function triageOnce(id: string): Promise<InboxItem> {
   const current = inboxRepo.get(id);
   if (!untouchedSince(item, current)) return current ?? item;
 
-  const parsed = parseTriageDecision(payload, item.content);
   const suggestion: InboxSuggestion = { action: "ignore", reason: parsed.reason };
 
-  if (parsed.decision === "task" && parsed.task) {
-    // Every task leaves here with a deadline: the one the item gave, or one
-    // worked out from what it asks — and if even that failed, a week.
-    const deadline = settleDeadline({
-      dueAtLocal: parsed.task.dueAtLocal,
-      basis: parsed.task.deadlineBasis,
-      why: parsed.task.deadlineWhy,
-      dueKind: parsed.task.dueKind,
-      todayKey,
-    });
+  /** Offer the user a task. It always has a deadline: the one the item gave,
+   *  or one worked out from what it asks — and if even that failed, a week. */
+  const offerTask = (
+    summary: string,
+    given: Omit<Parameters<typeof settleDeadline>[0], "todayKey">,
+    task: Pick<TaskDraft, "title" | "priority" | "projectId" | "tags">,
+  ) => {
+    const deadline = settleDeadline({ ...given, todayKey });
     const due = parseLocalDue(deadline.dueAtLocal, tz);
-    const project = parsed.task.projectName
-      ? projects.find((p) => p.name.toLowerCase() === parsed.task!.projectName!.toLowerCase())
-      : undefined;
     suggestion.action = "task";
     suggestion.task = {
-      title: parsed.task.title,
-      notes: composeInboxNotes({
-        summary: parsed.task.summary,
-        content: item.content,
-        fromLabel: item.fromLabel,
-        source: item.source,
-        receivedAt: item.receivedAt,
-        suggestedDeadline: deadline.inferred ? deadline.why : null,
-        tz,
-      }),
+      ...task,
+      notes: composeInboxNotes({ ...item, summary, suggestedDeadline: deadline.inferred ? deadline.why : null, tz }),
       dueAt: due.dueAt,
       dueKind: due.dueAt ? deadline.dueKind : "on",
       allDay: due.allDay,
-      priority: parsed.task.priority,
-      projectId: project?.id ?? null,
-      tags: parsed.task.tags,
     };
     if (deadline.inferred) {
       suggestion.dueSuggested = true;
       suggestion.dueWhy = deadline.why;
     }
+  };
+
+  if (parsed.decision === "task" && parsed.task) {
+    const { task } = parsed;
+    const project = projects.find((p) => p.name.toLowerCase() === task.projectName?.toLowerCase());
+    offerTask(
+      task.summary,
+      { dueAtLocal: task.dueAtLocal, basis: task.deadlineBasis, why: task.deadlineWhy, dueKind: task.dueKind },
+      { title: task.title, priority: task.priority, projectId: project?.id ?? null, tags: task.tags },
+    );
   } else if (parsed.decision === "note" && parsed.note) {
     suggestion.action = "note";
     suggestion.note = { ...parsed.note, content: parsed.note.content || item.content };
@@ -885,30 +918,38 @@ async function triageOnce(id: string): Promise<InboxItem> {
 
     if (target) {
       const changes: string[] = [];
-      const patch: Record<string, unknown> = {};
+      /** what the task said before, for its notes: nobody is asked first */
+      const was: string[] = [];
+      const patch: TaskPatch = {};
       if (parsed.update.dueAtLocal) {
         const due = parseLocalDue(parsed.update.dueAtLocal, tz);
-        if (due.dueAt && due.dueAt !== target.dueAt) {
+        // The day alone says nothing new about a task already timed that day.
+        const sameDay =
+          due.dueAt && target.dueAt && localDateKey(due.dueAt, tz) === localDateKey(target.dueAt, tz);
+        if (due.dueAt && due.dueAt !== target.dueAt && !(due.allDay && sameDay)) {
           patch.dueAt = due.dueAt;
           patch.allDay = due.allDay;
           changes.push(`due ${describeDue(due.dueAt, due.allDay, tz)}`);
+          if (target.dueAt) was.push(`due ${exactDue(target.dueAt, target.allDay, tz)}`);
         }
       }
       if (parsed.update.priority !== null && parsed.update.priority !== target.priority) {
         patch.priority = parsed.update.priority;
         changes.push(`priority ${PRIORITY_META[parsed.update.priority].short}`);
+        was.push(target.priority ? `priority ${PRIORITY_META[target.priority].short}` : "no priority");
       }
 
-      if (target.space === "joint") {
+      if (target.space === "joint" || (unsureHour && patch.dueAt && !patch.allDay)) {
         // The partner reads the shared list too, so news from the owner's own
         // mail or texts never lands there unseen: nothing is applied and no
         // summary is copied. The card names the task and the change instead.
         suggestion.action = "task";
         suggestion.reason =
-          `News for the shared task “${target.title.slice(0, 40)}”${changes.length ? ` — ${changes.join(", ")}` : ""}`.slice(0, 90);
+          `News for ${target.space === "joint" ? "the shared task " : ""}“${target.title.slice(0, 40)}”${changes.length ? ` — ${changes.join(", ")}` : ""}`.slice(0, 90);
       } else {
-        if (parsed.update.note) {
-          patch.notes = appendUpdateNote(target.notes, parsed.update.note, todayKey);
+        if (was.length || parsed.update.note) {
+          const said = [was.length ? `was ${was.join(", ")}.` : "", parsed.update.note].filter(Boolean).join(" ");
+          patch.notes = appendUpdateNote(target.notes, said, todayKey);
           if (changes.length === 0) changes.push("added a note");
         }
         if (Object.keys(patch).length > 0) tasksRepo.update(target.id, patch);
@@ -921,45 +962,26 @@ async function triageOnce(id: string): Promise<InboxItem> {
       }
     } else {
       // Couldn't match the task the model named. Keep the item in front of the
-      // user as a task to add: an "ignore" verdict would let the sweep dismiss
-      // news about something they are tracking.
-      const named = parsed.update.taskTitle || item.content;
-      // Settled like any other triaged task: the date the item gave, or a
-      // sensible one, and a real priority.
-      const deadline = settleDeadline({
-        dueAtLocal: parsed.update.dueAtLocal,
-        basis: parsed.update.dueAtLocal ? "stated" : "inferred",
-        why: "",
-        dueKind: "on",
-        todayKey,
-      });
-      const due = parseLocalDue(deadline.dueAtLocal, tz);
-      suggestion.action = "task";
+      // user as a task to add: a "nothing to do" verdict would lose news about
+      // something they are tracking.
       suggestion.reason = parsed.update.taskTitle
         ? `Mentions “${parsed.update.taskTitle.slice(0, 50)}” but no open task matches`
         : "News about a task, but no open task matches";
-      suggestion.task = {
-        title: named.slice(0, 80),
-        notes: composeInboxNotes({
-          summary: parsed.update.note,
-          content: item.content,
-          fromLabel: item.fromLabel,
-          source: item.source,
-          receivedAt: item.receivedAt,
-          suggestedDeadline: deadline.inferred ? deadline.why : null,
-          tz,
-        }),
-        dueAt: due.dueAt,
-        dueKind: due.dueAt ? deadline.dueKind : "on",
-        allDay: due.allDay,
-        priority: settlePriority(parsed.update.priority),
-        projectId: null,
-        tags: [],
-      };
-      if (deadline.inferred) {
-        suggestion.dueSuggested = true;
-        suggestion.dueWhy = deadline.why;
-      }
+      offerTask(
+        parsed.update.note,
+        {
+          dueAtLocal: parsed.update.dueAtLocal,
+          basis: parsed.update.dueAtLocal ? "stated" : "inferred",
+          why: "",
+          dueKind: "on",
+        },
+        {
+          title: (parsed.update.taskTitle || item.content).slice(0, 80),
+          priority: settlePriority(parsed.update.priority),
+          projectId: null,
+          tags: [],
+        },
+      );
     }
   } else {
     // dismiss / duplicate
@@ -967,7 +989,9 @@ async function triageOnce(id: string): Promise<InboxItem> {
       suggestion.duplicateOfTitle = parsed.duplicateOf;
       if (!suggestion.reason) suggestion.reason = `Already tracked: ${parsed.duplicateOf}`;
     }
-    if (item.source === "gmail") suggestion.autoDismissed = true;
+    // Mail goes to History by itself, except what the user brought back from
+    // there: that waits for them, with the reason on its card.
+    if (item.source === "gmail" && !item.settledAt) suggestion.autoDismissed = true;
   }
 
   inboxRepo.setSuggestion(id, suggestion);
@@ -991,22 +1015,6 @@ export function expireStaleInbox(now: Date = new Date(), days = INBOX_EXPIRY_DAY
       ...(item.suggestion ?? { action: "ignore", reason: "" }),
       expired: true,
     });
-    inboxRepo.resolve(item.id, "dismissed");
-  }
-  return stale.length;
-}
-
-/**
- * Closes out gmail items that already carry a "nothing to do here" verdict but
- * were left sitting in the inbox (pre-1.2 triage, or older failures). Returns
- * how many it swept.
- */
-export function sweepAutoDismissable(): number {
-  const stale = inboxRepo
-    .list({ status: "new" })
-    .filter((i) => i.source === "gmail" && i.suggestion?.action === "ignore");
-  for (const item of stale) {
-    inboxRepo.setSuggestion(item.id, { ...item.suggestion!, autoDismissed: true });
     inboxRepo.resolve(item.id, "dismissed");
   }
   return stale.length;

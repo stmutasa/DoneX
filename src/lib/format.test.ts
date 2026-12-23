@@ -4,9 +4,19 @@ import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest
 const ORIGINAL_TZ = process.env.TZ;
 process.env.TZ = "America/Los_Angeles";
 
-const { allDayKey, deadlineChip, dueLabel, isOverdue, keyToDate, setDisplayTimeZone } = await import(
-  "@/lib/format"
-);
+const {
+  allDayKey,
+  atTimeToday,
+  awayOffset,
+  dayHeading,
+  deadlineChip,
+  dueLabel,
+  isOverdue,
+  keyToDate,
+  onThisClock,
+  setDisplayTimeZone,
+  whenLabel,
+} = await import("@/lib/format");
 const { isoFromLocal } = await import("@/lib/utils");
 
 const NY = "America/New_York";
@@ -81,6 +91,50 @@ describe("all-day dates in the display zone", () => {
   it("ignores a zone the runtime does not know", () => {
     setDisplayTimeZone("Not/A_Zone");
     expect(dueLabel(allDay("2026-10-27"), true)).toBe("Overdue · 1d");
+  });
+});
+
+describe("away from home", () => {
+  it("is told by the clock, not by the name of the zone", () => {
+    expect(awayOffset()).toBeUndefined(); // where home is isn't known yet
+    setDisplayTimeZone("America/Vancouver");
+    expect(awayOffset()).toBeUndefined();
+    setDisplayTimeZone(NY);
+    expect(awayOffset()).toBe(-7 * 60);
+  });
+
+  it("says with a quick add what its time comes to at home", () => {
+    const cake = { dueAt: "2026-10-28T21:00:00Z", allDay: false, dueKind: "by" as const };
+    const weekly = { freq: "weekly" as const, byWeekday: [3] };
+    setDisplayTimeZone("America/Vancouver");
+    expect(whenLabel({ ...cake, recurrence: weekly })).toBe("By Tomorrow 2:00 PM · Every week on Wed");
+    setDisplayTimeZone(NY);
+    expect(whenLabel(cake)).toMatch(/^By Tomorrow 2:00 PM · 5:00\sPM at home$/);
+    expect(whenLabel({ dueAt: allDay("2026-10-28"), allDay: true })).toBe("Tomorrow");
+    expect(whenLabel({ recurrence: null })).toBe("");
+  });
+
+  it("has tonight on Today until midnight here, not in New York", () => {
+    const at = (dueAt: string, more = {}) => atTimeToday({ dueAt, dueKind: "on", allDay: false, ...more });
+    expect(at("2026-10-28T05:30:00Z")).toBe(true); // 10:30 PM here, the 28th there
+    expect(at("2026-10-28T08:00:00Z")).toBe(false); // 1 AM tomorrow here
+    expect(at("2026-10-28T05:30:00Z", { dueKind: "by" })).toBe(false);
+    expect(at(allDay("2026-10-28"), { allDay: true })).toBe(false);
+  });
+
+  it("keeps a day's ticks together in the Logbook, up to midnight here", () => {
+    const tick = (completedAt: string) => ({ id: completedAt, taskId: "t", title: "t", completedAt });
+    const [night, afternoon, morning, before] = ["28T05:30", "27T22:00", "27T15:49", "27T03:00"].map((at) => tick(`2026-10-${at}:00Z`));
+    // By New York's days 10:30 PM here is already the 28th.
+    const days = onThisClock([
+      { dateLocal: "2026-10-28", entries: [night] },
+      { dateLocal: "2026-10-27", entries: [afternoon, morning] },
+      { dateLocal: "2026-10-26", entries: [before] },
+    ]);
+    expect(days.map((day) => [dayHeading(day.dateLocal), day.entries])).toEqual([
+      ["Today", [night, afternoon, morning]],
+      ["Yesterday", [before]],
+    ]);
   });
 });
 

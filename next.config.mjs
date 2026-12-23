@@ -18,6 +18,15 @@ const nextConfig = {
   serverExternalPackages: ["better-sqlite3"],
   eslint: { ignoreDuringBuilds: true },
   env: { NEXT_PUBLIC_BUILD_ID: buildId },
+  // Pictures are served as they are. Next's resizing address would answer
+  // anyone and write to the disk, and nothing here uses it.
+  images: { unoptimized: true },
+  outputFileTracingExcludes: {
+    "*": ["node_modules/sharp/**", "node_modules/@img/**", "node_modules/typescript/**"],
+  },
+  // A tab already visited opens without asking the server for it again. The
+  // pages hold no data of their own; their lists are always asked for.
+  experimental: { staleTimes: { dynamic: 1800, static: 1800 } },
   ...(buildId === "dev" ? {} : { generateBuildId: async () => buildId }),
   headers: async () => [
     {
@@ -26,6 +35,15 @@ const nextConfig = {
         { key: "Cache-Control", value: "no-cache, no-store, must-revalidate" },
         { key: "Service-Worker-Allowed", value: "/" },
       ],
+    },
+    {
+      // Without this the lists go out uncompressed, ten times the size: Next
+      // keeps the type a route sets as a list, and its gzip only knows plain
+      // text. It overrides the route's own type, so only for routes that
+      // answer JSON and nothing else (src/lib/nextConfig.test.ts checks).
+      source:
+        "/api/:list(tasks|notes|inbox|logbook|joint|projects|trips|usage|stats|tags|settings|calendar|nearby)/:rest*",
+      headers: [{ key: "Content-Type", value: "application/json" }],
     },
   ],
 };

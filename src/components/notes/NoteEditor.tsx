@@ -1,10 +1,11 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { notesApi } from "@/lib/api";
-import type { ChecklistItem, Note } from "@/lib/types";
+import type { Note } from "@/lib/types";
 import { NOTE_COLORS } from "@/lib/types";
 import { relativeTime } from "@/lib/format";
+import { draftOf, isBlank, isSaved, newNote, rebase, unsavedPart, type NoteDraft } from "@/lib/noteDraft";
 import { cn } from "@/lib/utils";
 import { useAutoGrow } from "@/hooks/useAutoGrow";
 import { Sheet } from "@/components/ui/Sheet";
@@ -15,154 +16,169 @@ import { IconArchive, IconCheck, IconPin, IconPlus, IconTrash, IconX } from "@/c
 import { noteSwatch } from "./noteColors";
 
 let itemSeq = 0;
-const newItemId = () => `ci-${Date.now().toString(36)}-${++itemSeq}`;
+const newItem = (text: string) => ({ id: `ci-${Date.now().toString(36)}-${++itemSeq}`, text, done: false });
 
+interface Edit {
+  /** The note as the server last had it. */
+  base: Note;
+  draft: NoteDraft;
+  /** Typed in the "List item" box, not added yet. */
+  itemText: string;
+}
+const editOf = (note: Note): Edit => ({ base: note, draft: draftOf(note), itemText: "" });
+const NOTHING_OPEN = editOf(newNote("note"));
+
+/**
+ * Deliberately no autosave while typing: a note is written when you tap Save,
+ * or when you leave it in any other way, so backing out never loses what you
+ * typed. A new note is only created by its first save.
+ */
 export function NoteEditor({
   note,
-  open,
   onClose,
-  onChanged,
 }: {
   note: Note | null;
-  open: boolean;
-  /** Gets the note as the server last confirmed it, or null when that is
-   *  unknown (a failed save was discarded) or the note was deleted. */
-  onClose: (saved: Note | null) => void;
-  onChanged: () => void;
+  /** `changed` when the list may no longer show the note as it is. */
+  onClose: (changed: boolean) => void;
 }) {
   const confirm = useConfirm();
   const toast = useToast();
 
-  const [title, setTitle] = useState("");
-  const [content, setContent] = useState("");
-  const [items, setItems] = useState<ChecklistItem[]>([]);
-  const [color, setColor] = useState<string | null>(null);
-  const [pinned, setPinned] = useState(false);
-  const [itemDraft, setItemDraft] = useState("");
-  const [dirty, setDirty] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [savedAt, setSavedAt] = useState<string | null>(null);
-  const contentRef = useRef<HTMLTextAreaElement>(null);
-  const savedRef = useRef<Note | null>(null);
-  const closingRef = useRef(false);
+  const [edit, setEdit] = useState(NOTHING_OPEN);
+  /** The same, for a save that runs before the next render. */
+  const latest = useRef(edit);
+  const change = (next: Partial<Edit>) => {
+    latest.current = { ...latest.current, ...next };
+    setEdit(latest.current);
+  };
+  const setDraft = (fields: Partial<NoteDraft>) =>
+    change({ draft: { ...latest.current.draft, ...fields } });
 
-  useAutoGrow(contentRef, content, 420);
+  const [saving, setSaving] = useState(false);
+  const changed = useRef(false);
+  const closing = useRef(false);
+  const contentRef = useRef<HTMLTextAreaElement>(null);
+
+  const { base, draft, itemText } = edit;
+  const dirty = !!itemText.trim() || !!unsavedPart(base, draft);
+  const isNew = !isSaved(base);
+  useAutoGrow(contentRef, draft.content, 420);
 
   useEffect(() => {
-    if (!note || !open) return;
-    setTitle(note.title);
-    setContent(note.content);
-    setItems(note.items ?? []);
-    setColor(note.color);
-    setPinned(note.pinned);
-    setItemDraft("");
-    setDirty(false);
-    setSavedAt(note.updatedAt);
-    savedRef.current = note;
-  }, [note, open]);
+    if (!note) return;
+    changed.current = false;
+    change(editOf(note));
+  }, [note]);
 
-  /** Returns true only when the note actually reached the server. `nextItems`
-   *  stands in for `items` when it holds an item not yet in state. */
-  const persist = useCallback(async (nextItems: ChecklistItem[] = items): Promise<boolean> => {
-    if (!note) return false;
+  const addItem = () => {
+    const text = latest.current.itemText.trim();
+    if (!text) return;
+    change({
+      draft: { ...latest.current.draft, items: [...latest.current.draft.items, newItem(text)] },
+      itemText: "",
+    });
+  };
+
+  /** Sends what isn't saved yet. False when there was nothing to send. */
+  const send = async (): Promise<boolean> => {
+    addItem(); // what is still in its box; a row added as the box is left would move the button being pressed
+    const { base: before, draft: sent } = latest.current;
+    const patch = unsavedPart(before, sent);
+    // A key can still land while the editor closes, when no note is open any more.
+    if (!patch || before === NOTHING_OPEN.base) return false;
+    changed.current = true; // whatever comes of it: it may arrive though its answer doesn't
     setSaving(true);
     try {
-      const { note: saved } = await notesApi.update(note.id, {
-        title,
-        content,
-        items: nextItems,
-        color,
-        pinned,
-      });
-      if (nextItems !== items) {
-        setItems(nextItems);
-        setItemDraft("");
-      }
-      setSavedAt(saved.updatedAt);
-      setDirty(false);
-      savedRef.current = saved;
-      onChanged();
-      toast.success("Note saved");
+      const { note: saved } = isSaved(before)
+        ? await notesApi.update(before.id, patch)
+        : await notesApi.create({ id: before.id, kind: before.kind, ...sent });
+      change({ base: saved, draft: rebase(latest.current.draft, sent, saved) });
       return true;
-    } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not save note");
-      return false;
     } finally {
       setSaving(false);
     }
-  }, [note, title, content, items, color, pinned, onChanged, toast]);
-
-  /** The items plus the list item still in the box: it only becomes an item
-   *  on Enter or blur, and Escape or a tap on Save/Archive gets neither. */
-  const withDraftItem = (): { nextItems: ChecklistItem[]; pending: boolean } => {
-    const text = itemDraft.trim();
-    if (note?.kind !== "checklist" || !text) return { nextItems: items, pending: false };
-    return { nextItems: [...items, { id: newItemId(), text, done: false }], pending: true };
   };
 
-  // Save puts the note away. A failed write keeps the editor open so what you
-  // typed is still there to retry, rather than vanishing with the sheet.
+  // One save at a time: what is still unsaved depends on the last one's answer.
+  const lastSave = useRef<Promise<unknown>>(Promise.resolve());
+  const save = (): Promise<boolean> => {
+    const job = lastSave.current.then(send);
+    lastSave.current = job.catch(() => undefined);
+    return job;
+  };
+
+  // The note can also be left without being closed: a tapped notification loads
+  // another page, and Android ends apps that wait in the background.
+  const saveOnLeaving = useRef(save);
+  saveOnLeaving.current = save;
+  useEffect(() => {
+    const leave = () => saveOnLeaving.current();
+    const quietly = () => void leave().catch(() => undefined);
+    const onHide = () => document.visibilityState === "hidden" && quietly();
+    window.addEventListener("beforeunload", quietly);
+    document.addEventListener("visibilitychange", onHide);
+    return () => {
+      window.removeEventListener("beforeunload", quietly);
+      document.removeEventListener("visibilitychange", onHide);
+      leave().catch((err) => toast.error(`Your note wasn’t saved: ${reasonFor(err)}`));
+    };
+  }, [toast]);
+
+  const done = () => {
+    change(NOTHING_OPEN);
+    onClose(changed.current);
+  };
+
   const saveAndClose = async () => {
-    if (await persist(withDraftItem().nextItems)) onClose(savedRef.current);
+    let saved = false;
+    while (await save()) saved = true; // again, for what was typed meanwhile
+    // Saved when the app was left for a moment, then emptied: a new note left empty isn't kept.
+    const last = latest.current.base;
+    if (note && !isSaved(note) && isSaved(last) && isBlank(last)) {
+      await notesApi.remove(last.id);
+      saved = false;
+    }
+    if (saved) toast.success("Note saved");
+    done();
   };
 
-  const touch = () => setDirty(true);
+  const onSave = () => saveAndClose().catch((err) => toast.error(reasonFor(err)));
 
-  // Deliberately no autosave-while-typing: a note only writes to the server
-  // when you tap Save, or when you close it (so backing out never silently
-  // discards what you typed). If that save fails, the sheet stays open unless
-  // you choose to throw the changes away.
   const close = async () => {
-    if (closingRef.current) return;
-    closingRef.current = true;
+    if (closing.current) return;
+    closing.current = true;
     try {
-      const { nextItems, pending } = withDraftItem();
-      if ((dirty || pending) && !(await persist(nextItems))) {
-        const discard = await confirm({
-          title: "Close without saving?",
-          message: "This note could not be saved. If you close it now, your changes are lost.",
-          confirmLabel: "Discard changes",
-          cancelLabel: "Keep editing",
-          destructive: true,
-        });
-        if (discard) onClose(null);
-        return;
-      }
-      onClose(savedRef.current);
+      await saveAndClose();
+    } catch (err) {
+      toast.error(reasonFor(err));
+      const discard = await confirm({
+        title: "Close without saving?",
+        message: "This note could not be saved. If you close it now, your changes are lost.",
+        confirmLabel: "Discard changes",
+        cancelLabel: "Keep editing",
+        destructive: true,
+      });
+      if (discard) done();
     } finally {
-      closingRef.current = false;
+      closing.current = false;
     }
   };
 
-  const addItem = () => {
-    const text = itemDraft.trim();
-    if (!text) return;
-    setItems((prev) => [...prev, { id: newItemId(), text, done: false }]);
-    setItemDraft("");
-    touch();
-  };
-
   const onArchive = async () => {
-    if (!note) return;
     try {
-      // Unsaved edits travel with the archive, so archiving never drops them.
-      const { nextItems, pending } = withDraftItem();
-      const { note: saved } = await notesApi.update(note.id, {
-        ...(dirty || pending ? { title, content, items: nextItems, color, pinned } : {}),
-        archived: !note.archived,
-      });
-      setDirty(false);
-      savedRef.current = saved;
-      toast.success(note.archived ? "Note restored" : "Note archived");
-      onChanged();
-      onClose(saved);
+      await save();
+      const { id, archived } = latest.current.base;
+      changed.current = true;
+      await notesApi.update(id, { archived: !archived });
+      while (await save()); // what was typed meanwhile
+      toast.success(archived ? "Note restored" : "Note archived");
+      done();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not archive");
+      toast.error(reasonFor(err));
     }
   };
 
   const onDelete = async () => {
-    if (!note) return;
     const ok = await confirm({
       title: "Delete this note?",
       message: "This can’t be undone.",
@@ -171,47 +187,53 @@ export function NoteEditor({
     });
     if (!ok) return;
     try {
-      await notesApi.remove(note.id);
-      toast.success("Note deleted");
-      onChanged();
-      onClose(null);
+      await lastSave.current;
+      const last = latest.current.base;
+      if (isSaved(last) || changed.current) {
+        changed.current = true;
+        await notesApi.remove(last.id);
+        toast.success("Note deleted");
+      }
+      done();
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : "Could not delete");
+      toast.error(reasonFor(err));
     }
   };
 
+  const setItem = (index: number, fields: { text?: string; done?: boolean }) =>
+    setDraft({ items: draft.items.map((it, i) => (i === index ? { ...it, ...fields } : it)) });
+
   return (
     <Sheet
-      open={open}
+      open={!!note}
       onClose={close}
       size="lg"
-      title={`${note?.kind === "checklist" ? "Checklist" : "Note"}${note?.archived ? " · Archived" : ""}`}
+      title={`${base.kind === "checklist" ? "Checklist" : "Note"}${base.archived ? " · Archived" : ""}`}
       subtitle={
         saving
           ? "Saving…"
           : dirty
             ? "Unsaved changes"
-            : savedAt
-              ? `Saved ${relativeTime(savedAt)}`
+            : !isNew
+              ? `Saved ${relativeTime(base.updatedAt)}`
               : undefined
       }
       actions={
         <>
           <IconButton
-            label={pinned ? "Unpin note" : "Pin note"}
+            label={draft.pinned ? "Unpin note" : "Pin note"}
             size="sm"
-            active={pinned}
-            onClick={() => {
-              setPinned((p) => !p);
-              touch();
-            }}
+            active={draft.pinned}
+            onClick={() => setDraft({ pinned: !draft.pinned })}
           >
             <IconPin className="h-[18px] w-[18px]" />
           </IconButton>
-          <IconButton label={note?.archived ? "Restore note" : "Archive note"} size="sm" onClick={onArchive}>
-            <IconArchive className="h-[18px] w-[18px]" />
-          </IconButton>
-          <IconButton label="Delete note" size="sm" className="text-danger" onClick={onDelete}>
+          {!isNew ? (
+            <IconButton label={base.archived ? "Restore note" : "Archive note"} size="sm" onClick={onArchive}>
+              <IconArchive className="h-[18px] w-[18px]" />
+            </IconButton>
+          ) : null}
+          <IconButton label="Delete note" size="sm" className="!text-danger" onClick={onDelete}>
             <IconTrash className="h-[18px] w-[18px]" />
           </IconButton>
         </>
@@ -219,41 +241,25 @@ export function NoteEditor({
       footer={
         <div className="flex items-center gap-2">
           <div className="flex flex-1 items-center gap-1.5">
-            <button
-              type="button"
-              aria-label="No colour"
-              onClick={() => {
-                setColor(null);
-                touch();
-              }}
-              className={cn(
-                "h-8 w-8 rounded-full border-2 transition-transform active:scale-95",
-                color === null && "ring-2 ring-accent ring-offset-2 ring-offset-elev",
-              )}
-              style={noteSwatch(null)}
-            />
-            {NOTE_COLORS.map((c) => (
+            {[null, ...NOTE_COLORS].map((c) => (
               <button
-                key={c}
+                key={c ?? "none"}
                 type="button"
-                aria-label={`Colour ${c}`}
-                onClick={() => {
-                  setColor(c);
-                  touch();
-                }}
+                aria-label={c ? `Colour ${c}` : "No colour"}
+                onClick={() => setDraft({ color: c })}
                 className={cn(
                   "h-8 w-8 rounded-full border-2 transition-transform active:scale-95",
-                  color === c && "ring-2 ring-accent ring-offset-2 ring-offset-elev",
+                  draft.color === c && "ring-2 ring-accent ring-offset-2 ring-offset-elev",
                 )}
                 style={noteSwatch(c)}
               />
             ))}
           </div>
           {dirty ? (
-            <Button size="sm" variant="primary" loading={saving} onClick={saveAndClose}>
+            <Button size="sm" variant="primary" loading={saving} onClick={onSave}>
               Save
             </Button>
-          ) : savedAt ? (
+          ) : !isNew ? (
             <span className="flex items-center gap-1 text-[12px] text-ok">
               <IconCheck className="h-3.5 w-3.5" strokeWidth={3} /> Saved
             </span>
@@ -263,28 +269,20 @@ export function NoteEditor({
     >
       <div className="space-y-3 pt-1">
         <input
-          value={title}
-          onChange={(e) => {
-            setTitle(e.target.value);
-            touch();
-          }}
+          value={draft.title}
+          onChange={(e) => setDraft({ title: e.target.value })}
           placeholder="Title"
           className="w-full bg-transparent text-[19px] font-medium text-ink outline-none placeholder:text-faint"
         />
 
-        {note?.kind === "checklist" ? (
+        {base.kind === "checklist" ? (
           <div className="space-y-1.5">
-            {items.map((item, index) => (
+            {draft.items.map((item, index) => (
               <div key={item.id} className="flex items-center gap-2">
                 <button
                   type="button"
                   aria-label={item.done ? `Uncheck ${item.text}` : `Check ${item.text}`}
-                  onClick={() => {
-                    setItems((prev) =>
-                      prev.map((it, i) => (i === index ? { ...it, done: !it.done } : it)),
-                    );
-                    touch();
-                  }}
+                  onClick={() => setItem(index, { done: !item.done })}
                   className={cn(
                     "grid h-6 w-6 shrink-0 place-items-center rounded-[7px] border-2 transition-colors",
                     item.done
@@ -296,13 +294,7 @@ export function NoteEditor({
                 </button>
                 <input
                   value={item.text}
-                  onChange={(e) => {
-                    const value = e.target.value;
-                    setItems((prev) =>
-                      prev.map((it, i) => (i === index ? { ...it, text: value } : it)),
-                    );
-                    touch();
-                  }}
+                  onChange={(e) => setItem(index, { text: e.target.value })}
                   className={cn(
                     "min-w-0 flex-1 bg-transparent py-1.5 text-[15px] text-ink outline-none",
                     item.done && "task-done-title",
@@ -311,10 +303,7 @@ export function NoteEditor({
                 <IconButton
                   label={`Delete item ${item.text}`}
                   size="sm"
-                  onClick={() => {
-                    setItems((prev) => prev.filter((_, i) => i !== index));
-                    touch();
-                  }}
+                  onClick={() => setDraft({ items: draft.items.filter((_, i) => i !== index) })}
                 >
                   <IconX className="h-3.5 w-3.5" />
                 </IconButton>
@@ -326,15 +315,15 @@ export function NoteEditor({
                 <IconPlus className="h-4 w-4" />
               </span>
               <input
-                value={itemDraft}
-                onChange={(e) => setItemDraft(e.target.value)}
+                value={itemText}
+                autoFocus={isNew}
+                onChange={(e) => change({ itemText: e.target.value })}
                 onKeyDown={(e) => {
                   if (e.key === "Enter") {
                     e.preventDefault();
                     addItem();
                   }
                 }}
-                onBlur={addItem}
                 placeholder="List item"
                 className="min-w-0 flex-1 bg-transparent py-1.5 text-[15px] text-ink outline-none placeholder:text-faint"
               />
@@ -343,11 +332,9 @@ export function NoteEditor({
         ) : (
           <textarea
             ref={contentRef}
-            value={content}
-            onChange={(e) => {
-              setContent(e.target.value);
-              touch();
-            }}
+            value={draft.content}
+            autoFocus={isNew}
+            onChange={(e) => setDraft({ content: e.target.value })}
             placeholder="Write something…"
             rows={6}
             className="w-full resize-none bg-transparent text-[15px] leading-relaxed text-ink outline-none placeholder:text-faint"
@@ -357,3 +344,5 @@ export function NoteEditor({
     </Sheet>
   );
 }
+
+const reasonFor = (err: unknown) => (err instanceof Error ? err.message : "Something went wrong");

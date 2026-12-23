@@ -13,7 +13,7 @@ export function AiNudge({ onDismiss, what = "briefing" }: { onDismiss?: () => vo
       <div className="min-w-0 flex-1">
         <p className="text-[15px] font-medium text-ink">Connect an AI model</p>
         <p className="mt-0.5 text-[13px] leading-relaxed text-muted">
-          Add a provider key and DoneX can write your {what}, plan your day, and chat with you.
+          Add a provider key and DoneX can write your {what} and sort what lands in your inbox.
         </p>
         <Link
           href="/settings/ai"
