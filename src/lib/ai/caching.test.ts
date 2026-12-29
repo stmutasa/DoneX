@@ -13,7 +13,10 @@ const base = {
   openTasks: "OVERDUE (1)\n- renew the permit",
   projectNames: ["House"],
   tags: ["errands"],
-  sentDigest: "(none)",
+  sentLines: "[S1] Fri 2026-10-23 09:00: the user wrote to Bo",
+  doneLines: "",
+  itemLines: "",
+  broughtBack: false,
   feedbackDigest: "",
 };
 

@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 import { requireOwner } from "@/lib/auth";
-import { aiConfigured, triageInboxItem, triageItems } from "@/lib/ai";
+import { aiConfigured, dropHandled, triageInboxItem, triageItems } from "@/lib/ai";
 import { inboxRepo } from "@/lib/db/repos";
 
 export const dynamic = "force-dynamic";
@@ -49,6 +49,7 @@ export async function POST(req: Request): Promise<Response> {
   let kept = 0;
   let dismissed = 0;
   let updated = 0;
+  let handled = 0;
   // A failed item is still waiting in the inbox, but nothing has looked at it
   // yet, so it is not "kept for review".
   let failed = 0;
@@ -62,11 +63,18 @@ export async function POST(req: Request): Promise<Response> {
     // Credit triage only with what it did itself; the user may have settled
     // an item while the model was thinking.
     else if (after.status === "resolved" && after.suggestion?.updatedTaskTitle) updated += 1;
+    else if (after.status === "dismissed" && after.suggestion?.handled) handled += 1;
     else if (after.status === "dismissed" && after.suggestion?.autoDismissed) dismissed += 1;
   });
 
   if (failure && pending.length > 0 && failed === pending.length) {
     return NextResponse.json({ error: failure }, { status: 502 });
   }
-  return NextResponse.json({ kept, dismissed, updated, failed, ...(failure ? { failure } : {}) });
+  // The ones already sorted: has the user taken care of any since?
+  try {
+    handled += await dropHandled({ full: true });
+  } catch (err) {
+    console.error("[inbox] handled check", err);
+  }
+  return NextResponse.json({ kept, dismissed, updated, handled, failed, ...(failure ? { failure } : {}) });
 }

@@ -12,6 +12,7 @@ import {
   tasksRepo,
 } from "@/lib/db/repos";
 import { getDb } from "@/lib/db";
+import { citedEvidence } from "@/lib/handled";
 import { addDaysToDateKey, clamp, isoFromLocal, localDateKey, localTimeKey, mapLimit, nowIso } from "@/lib/utils";
 import { effectivePriority } from "@/lib/deadline";
 import { composeInboxNotes } from "@/lib/inboxNotes";
@@ -76,7 +77,7 @@ import {
 } from "@/lib/ai/prompts";
 
 /** One non-streaming JSON call, with a single stricter retry on parse failure. */
-async function jsonCall(
+export async function jsonCall(
   prompt: string,
   maxTokens = 1400,
   feature: AiFeature = "other",
@@ -486,12 +487,14 @@ export function parseLocalDue(raw: unknown, tz: string): { dueAt: string | null;
   return { dueAt: parsed.toISOString(), allDay: false };
 }
 
-export type TriageDecision = "task" | "note" | "dismiss" | "duplicate" | "update";
+export type TriageDecision = "task" | "note" | "dismiss" | "duplicate" | "update" | "handled";
 
 export interface ParsedTriage {
   decision: TriageDecision;
   reason: string;
   duplicateOf: string;
+  /** the line of evidence a "handled" verdict rests on */
+  handledBy: string;
   update: {
     taskTitle: string;
     dueAtLocal: string | null;
@@ -523,7 +526,7 @@ export function parseTriageDecision(
 ): ParsedTriage {
   const raw = asString(payload.decision ?? payload.action)?.toLowerCase().trim() ?? "";
   const decision: TriageDecision =
-    raw === "note" || raw === "dismiss" || raw === "duplicate" || raw === "update" || raw === "ignore"
+    raw === "note" || raw === "dismiss" || raw === "duplicate" || raw === "update" || raw === "handled" || raw === "ignore"
       ? raw === "ignore"
         ? "dismiss"
         : (raw as TriageDecision)
@@ -531,6 +534,8 @@ export function parseTriageDecision(
 
   const reason = (asString(payload.reason) ?? "").trim().slice(0, 90);
   const duplicateOf = (asString(payload.duplicateOf) ?? "").trim().slice(0, 120);
+
+  const handledBy = (asString(payload.handledBy) ?? "").trim().slice(0, 12);
 
   let update: ParsedTriage["update"] = null;
   if (decision === "update") {
@@ -578,7 +583,7 @@ export function parseTriageDecision(
     };
   }
 
-  return { decision, reason, duplicateOf, update, task, note };
+  return { decision, reason, duplicateOf, handledBy, update, task, note };
 }
 
 /** Weather for the briefing, keyed off the last client-reported position
@@ -625,16 +630,6 @@ export function buildFeedbackDigest(entries: TriageFeedback[], caps = LESSONS): 
   return parts.join("\n\n");
 }
 
-/** Sent-mail context, imported lazily: the Google module is server-only. */
-async function safeSentDigest(): Promise<string> {
-  try {
-    const { recentSentDigest } = await import("@/lib/google/sent");
-    return await recentSentDigest();
-  } catch {
-    return "";
-  }
-}
-
 /** The user's notes are kept whole; only the new stamp is capped. */
 export function appendUpdateNote(existing: string, addition: string, todayKey: string): string {
   const stamp = `Update (${todayKey}): ${addition.trim()}`.slice(0, 300);
@@ -670,7 +665,7 @@ export function findUpdateTarget(title: string, tasks: Task[]): Task | null {
 
 /** Nothing but triage may have touched the item while the model thought it
  *  over: still new, with the suggestion it had when triage read it. */
-function untouchedSince(before: InboxItem, now: InboxItem | null): now is InboxItem {
+export function untouchedSince(before: InboxItem, now: InboxItem | null): now is InboxItem {
   return (
     now !== null &&
     now.status === "new" &&
@@ -827,7 +822,8 @@ async function onAnotherClock(then: Date): Promise<boolean> {
 /**
  * Triage decides AND acts: clearly-irrelevant or already-tracked GMAIL items
  * are dismissed on the spot; items carrying NEW info about an open task update
- * that task directly. The verdict is stored first, so History always shows
+ * that task directly; anything the evidence shows was taken care of since it
+ * arrived goes too, wherever it came from. The verdict is stored first, so History always shows
  * why. Items the user captured themselves (sms/quick) are never auto-closed
  * without an action being taken — a dismiss verdict just becomes an "ignore"
  * suggestion they can act on.
@@ -845,6 +841,10 @@ async function triageOnce(id: string, cacheShared: boolean): Promise<InboxItem> 
   const todayKey = localDateKey(now, tz);
   const projects = projectsRepo.list();
 
+  // Loaded when needed: it reads mail and calendar, which are server-only.
+  const { asHandled, evidenceFor } = await import("@/lib/ai/handled");
+  const evidence = await evidenceFor(item, tz, now);
+
   const parts = triagePrompt({
     content: item.content,
     fromLabel: item.fromLabel,
@@ -856,7 +856,10 @@ async function triageOnce(id: string, cacheShared: boolean): Promise<InboxItem> 
     openTasks: openTaskTitles(tz),
     projectNames: projects.map((p) => p.name),
     tags: tasksRepo.allTags().slice(0, 20),
-    sentDigest: await safeSentDigest(),
+    sentLines: evidence.sentLines,
+    doneLines: evidence.doneLines,
+    itemLines: evidence.itemLines,
+    broughtBack: !!item.settledAt,
     feedbackDigest: buildFeedbackDigest(feedbackRepo.list()),
   });
   // The rules and the user's context are shared by every item in a run, so
@@ -873,6 +876,7 @@ async function triageOnce(id: string, cacheShared: boolean): Promise<InboxItem> 
   const current = inboxRepo.get(id);
   if (!untouchedSince(item, current)) return current ?? item;
 
+  evidence.judged();
   const suggestion: InboxSuggestion = { action: "ignore", reason: parsed.reason };
 
   /** Offer the user a task. It always has a deadline: the one the item gave,
@@ -983,6 +987,11 @@ async function triageOnce(id: string, cacheShared: boolean): Promise<InboxItem> 
         },
       );
     }
+  } else if (parsed.decision === "handled") {
+    // Without a line that shows it, or once the user has brought the item
+    // back, it stays in front of them with the reason on its card.
+    const proof = item.settledAt ? null : citedEvidence(parsed.handledBy, evidence.shown, item.receivedAt);
+    if (proof) Object.assign(suggestion, asHandled(parsed.reason, proof));
   } else {
     // dismiss / duplicate
     if (parsed.decision === "duplicate" && parsed.duplicateOf) {

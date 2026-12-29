@@ -940,6 +940,13 @@ export const completionsRepo = {
       .sort(([a], [b]) => b.localeCompare(a))
       .map(([dateLocal, entries]) => ({ dateLocal, entries }));
   },
+  /** Everything ticked off since, by either person, on any list. */
+  since(iso: string): { id: string; title: string; completedAt: string; completedBy: SessionRole }[] {
+    const rows = getDb()
+      .prepare("SELECT id, title, completed_at, completed_by FROM completions WHERE completed_at >= ? ORDER BY completed_at DESC LIMIT 300")
+      .all(iso) as { id: string; title: string; completed_at: string; completed_by: SessionRole }[];
+    return rows.map((r) => ({ id: r.id, title: r.title, completedAt: r.completed_at, completedBy: r.completed_by }));
+  },
   /** Whether the Logbook goes back further than this day. */
   loggedBefore(dateKey: string): boolean {
     return !!getDb().prepare(`SELECT 1 ${FROM_LOGBOOK} AND c.date_local < ? LIMIT 1`).get(dateKey);
@@ -1247,6 +1254,13 @@ export const inboxRepo = {
   /** Whether something from outside has been taken in before, whatever became of it. */
   has(externalId: string): boolean {
     return !!getDb().prepare("SELECT 1 FROM inbox_items WHERE external_id=?").get(externalId);
+  },
+  /** Texts and the user's own thoughts since, whatever became of them. */
+  writtenSince(iso: string): InboxItem[] {
+    const rows = getDb()
+      .prepare("SELECT * FROM inbox_items WHERE source<>'gmail' AND received_at >= ? ORDER BY received_at DESC LIMIT 200")
+      .all(iso) as InboxRow[];
+    return rows.map(rowToInbox);
   },
   /** Items still waiting that landed at or before `cutoffIso`, however many. */
   waitingSince(cutoffIso: string): InboxItem[] {

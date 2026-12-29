@@ -88,7 +88,9 @@ export default function InboxPage() {
         toast.success(result.suggestion.reason || `Updated “${result.suggestion.updatedTaskTitle}”`);
       } else if (result && result.status === "dismissed") {
         toast.success(
-          result.suggestion?.duplicateOfTitle
+          result.suggestion?.handled
+            ? `Already taken care of — ${result.suggestion.reason}`
+            : result.suggestion?.duplicateOfTitle
             ? `Dismissed — already tracked: ${result.suggestion.duplicateOfTitle}`
             : "Dismissed — nothing to do here",
         );
@@ -103,12 +105,13 @@ export default function InboxPage() {
   const triageAll = async () => {
     setTriaging(true);
     try {
-      const { kept, dismissed, updated, failed, failure } = await inboxApi.triage();
+      const { kept, dismissed, updated, handled, failed, failure } = await inboxApi.triage();
       await refreshAll();
       const parts: string[] = [];
       if (typeof kept === "number" && kept > 0) parts.push(`${kept} for you to review`);
       if (typeof updated === "number" && updated > 0)
         parts.push(`${updated} task${updated === 1 ? "" : "s"} updated`);
+      if (typeof handled === "number" && handled > 0) parts.push(`${handled} already taken care of`);
       if (typeof dismissed === "number" && dismissed > 0) parts.push(`${dismissed} auto-dismissed`);
       if (parts.length || !failed) toast.success(parts.length ? parts.join(" · ") : "Nothing needed triaging");
       if (typeof failed === "number" && failed > 0) {
@@ -247,7 +250,7 @@ export default function InboxPage() {
                       className="mt-2 flex items-start gap-2.5 rounded-2xl border border-stroke bg-elev/60 px-3.5 py-3"
                     >
                       <span className="mt-0.5 text-[13px]">
-                        {item.status === "resolved" ? "✅" : "🗑️"}
+                        {item.status === "resolved" || item.suggestion?.handled ? "✅" : "🗑️"}
                       </span>
                       <span className="min-w-0 flex-1">
                         <span className="line-clamp-2 block text-[13.5px] text-muted">
@@ -259,6 +262,8 @@ export default function InboxPage() {
                             ? ` · AI: ${item.suggestion.reason || `updated — ${item.suggestion.updatedTaskTitle}`}`
                             : item.suggestion?.expired
                               ? " · cleared after a week"
+                            : item.suggestion?.handled
+                              ? ` · AI: already taken care of — ${item.suggestion.reason}`
                             : item.suggestion?.autoDismissed
                               ? ` · AI: ${
                                   item.suggestion.duplicateOfTitle

@@ -80,8 +80,8 @@ can sort them by distance.
 
 | Scope | Why |
 |---|---|
-| `calendar.events` | Read your events for Today, the briefing, trips and the shared calendar. DoneX never creates or changes an event. |
-| `gmail.readonly` | Read the mail that is triaged into the DoneX inbox: unread mail in your inbox from the last 7 days, without what Gmail files under Promotions and Social. Change the search under **Which mail gets pulled in**. Triage also looks at what you sent in the last day, to know what you have already answered. Read-only — DoneX never sends or deletes mail, or marks it as read. |
+| `calendar.events` | Read your events for Today, the briefing, trips and the shared calendar, and newly added ones to tell that something in the inbox has been booked. DoneX never creates or changes an event. |
+| `gmail.readonly` | Read the mail that is triaged into the DoneX inbox: unread mail in your inbox from the last 7 days, without what Gmail files under Promotions and Social. Change the search under **Which mail gets pulled in**. To tell what you have already taken care of, triage also looks at the mail you sent in the last two weeks and, while Gmail import is on, at the mail you got in that time, read or not (again without Promotions and Social). The subject and first lines of what may be about a waiting item, and of your latest sent mail, go to your AI provider. Read-only — DoneX never sends or deletes mail, or marks it as read. |
 
 (DoneX also requests `openid` + `email` at connect time, only to show which
 Google account is connected.)

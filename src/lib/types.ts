@@ -145,6 +145,8 @@ export interface InboxSuggestion {
   updatedTaskTitle?: string;
   /** triage resolved this item itself instead of waiting on the user */
   autoDismissed?: boolean;
+  /** dropped because something since has taken care of it; `reason` says what */
+  handled?: boolean;
   /** cleared because it sat in the inbox for a week without being acted on */
   expired?: boolean;
   task?: TaskDraft;

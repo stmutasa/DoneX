@@ -18,7 +18,9 @@ import {
   generateBriefing,
   generateJointDigest,
   generateWeeklyReview,
+  dropHandled,
   expireStaleInbox,
+  lastFullCheck,
   refreshFallbackModel,
   triageItems,
 } from "@/lib/ai";
@@ -68,6 +70,8 @@ const KV_LAST_GMAIL_SCAN = "sched.lastGmailScan";
 const KV_LAST_TRIAGE_SLOT = "sched.lastTriageSlot";
 /** When triage last ran: what came before has had its turn until the next slot. */
 const KV_LAST_TRIAGE_RUN = "sched.lastTriageRun";
+/** When what is waiting was last looked at for being taken care of. */
+const KV_LAST_HANDLED_CHECK = "sched.lastHandledCheck";
 const KV_INBOX_ALERTS = "sched.inboxAlerts";
 const KV_LAST_BACKUP_WEEK = "sched.lastBackupWeek";
 /** Per person, so a nudge is a once-a-day check rather than every tick. */
@@ -85,6 +89,10 @@ const kvLastDigestDay = (role: SessionRole) => `sched.lastJointDigest.${role}`;
 /** The week each person's Sunday week-ahead was last claimed for, on the clock that sent it. */
 const kvWeekAheadWeek = (role: SessionRole) => `sched.weekAheadWeek.${role}`;
 
+/** What is waiting is looked at again this often, for the user's own doings… */
+const HANDLED_CHECK_MS = 60 * 60 * 1000;
+/** …and this often for anything at all that may have settled it. */
+const HANDLED_FULL_MS = 5.5 * 60 * 60 * 1000;
 /** Fixed inbox-triage times (local, user's tz): morning, midday, evening. */
 const TRIAGE_TIMES = ["06:00", "14:00", "20:00"];
 /** Items the model answered for but not usably, by how many runs in a row. After
@@ -257,6 +265,7 @@ async function runInboxJobs(): Promise<void> {
     await runGmailScan(settings);
     await runScheduledTriage(settings, new Date());
     await runTextTriage(settings, new Date());
+    await runHandledCheck(settings, new Date());
   } catch (err) {
     console.error("[scheduler] inbox", err);
   } finally {
@@ -869,6 +878,23 @@ async function runTextTriage(settings: AppSettings, now: Date): Promise<void> {
     if (texts.length > 0) await triageRun(texts.slice(0, 30), now);
   } catch (err) {
     console.error("[scheduler] text triage", err);
+  }
+}
+
+/**
+ * Clears what the user has taken care of since it landed: they replied, paid,
+ * ticked it off. Silent: a card that is gone needs no alert, and History says
+ * why it went.
+ */
+async function runHandledCheck(settings: AppSettings, now: Date): Promise<void> {
+  try {
+    if (!aiConfigured() || inQuietHours(settings)) return;
+    const last = settingsRepo.getKV(KV_LAST_HANDLED_CHECK) ?? "";
+    if (last && now.getTime() - Date.parse(last) < HANDLED_CHECK_MS) return;
+    settingsRepo.setKV(KV_LAST_HANDLED_CHECK, now.toISOString()); // claim before the slow work
+    await dropHandled({ full: now.getTime() - lastFullCheck() >= HANDLED_FULL_MS });
+  } catch (err) {
+    console.error("[scheduler] handled check", err);
   }
 }
 

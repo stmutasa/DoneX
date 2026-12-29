@@ -53,6 +53,8 @@ vi.mock("@/lib/push", () => ({
 }));
 
 vi.mock("@/lib/ai", () => ({
+  dropHandled: async () => 0,
+  lastFullCheck: () => 0,
   aiConfigured: () => fake.ai,
   generateBriefing: async (
     dateLocal: string,

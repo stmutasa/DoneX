@@ -352,6 +352,17 @@ a dismissed item back. When you'd rather teach it, tap **Dismiss because…** an
 say why in a few words: triage follows that from then on. Settings → **Triage
 lessons** lists what you taught it.
 
+**Already taken care of?** Then it leaves the inbox by itself. DoneX looks at what
+happened after the item arrived: your reply, a later email ("payment received"), a
+task either of you ticked off, a newer text, something new on your calendar. If one of
+those shows the matter is finished, the item goes to **History** with the reason, such
+as *already taken care of — You sent Ana the form on Monday*. A promise ("I'll do it
+tomorrow") or a second reminder doesn't count. It looks once an hour at what you did
+yourself, and a few times a day (or when you tap **Triage all**) at everything else,
+never during Bedtime. It asks the AI only when something new may be about a waiting
+item. If it was wrong, **Restore…** brings the item back, and it then stays until you
+deal with it.
+
 Anything still waiting a week after it arrived is cleared on its own, so the
 list doesn't fill up with things you've decided to ignore. It moves to
 **History**, marked *cleared after a week*, and **Restore…** brings it back for
@@ -491,7 +502,7 @@ dropped automatically.
 **Prompt caching.** Inbox triage is where most tokens go: it runs on
 forwarded texts and new mail every hour, three scheduled times a day, and when you tap
 **Suggest** or **Triage all**. Each call sends the parts that don't change between
-items first (the triage rules, your open tasks, recent sent mail, your past
+items first (the triage rules, your open tasks, recent sent mail and finished tasks, your past
 corrections, projects and tags) and the item itself last. Providers serve that
 repeated part from their cache at a fraction of the normal price, so the first
 item in a run pays full price and the ones after it mostly don't. The page shows

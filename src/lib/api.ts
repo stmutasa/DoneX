@@ -361,6 +361,8 @@ export const inboxApi = {
       kept?: number;
       dismissed?: number;
       updated?: number;
+      /** taken care of since they arrived */
+      handled?: number;
       failed?: number;
       failure?: string;
     }>(

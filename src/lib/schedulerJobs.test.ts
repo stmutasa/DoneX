@@ -24,6 +24,9 @@ const fake = vi.hoisted(() => ({
   modelChecks: 0,
   backups: 0,
   diskFull: false,
+  /** each look at what is waiting: whether it was a full one */
+  handledChecks: [] as boolean[],
+  fullAt: 0,
 }));
 
 vi.mock("@/lib/push", () => ({
@@ -34,6 +37,8 @@ vi.mock("@/lib/push", () => ({
   },
 }));
 vi.mock("@/lib/ai", () => ({
+  dropHandled: async ({ full }: { full: boolean }) => (fake.handledChecks.push(full), full && (fake.fullAt = Date.now()), 0),
+  lastFullCheck: () => fake.fullAt,
   aiConfigured: () => true,
   generateBriefing: async () => null,
   generateWeeklyReview: async () => null,
@@ -107,7 +112,7 @@ afterEach(() => {
 
 // Everything quiet; each test turns on what it is about.
 beforeEach(() => {
-  Object.assign(fake, { pushes: [], reached: 1, scans: 0, mail: 0, triaged: [], answers: true, modelChecks: 0, backups: 0, diskFull: false });
+  Object.assign(fake, { pushes: [], reached: 1, scans: 0, mail: 0, triaged: [], answers: true, modelChecks: 0, backups: 0, diskFull: false, handledChecks: [], fullAt: 0 });
   getDb().exec("DELETE FROM settings; DELETE FROM inbox_items; DELETE FROM google_tokens;");
   settingsRepo.updateApp({
     tz: NY,
@@ -310,5 +315,13 @@ describe("a weekly backup that fails", () => {
       ["This week's backup failed", ["owner"]],
       ["Weekly backup ready", ["owner"]],
     ]);
+  });
+});
+
+describe("what was taken care of", () => {
+  it("is looked for once an hour, at everything a few times a day, and not at Bedtime", async () => {
+    settingsRepo.updateApp({ notifications: { quietHoursEnabled: true, quietStart: "22:00", quietEnd: "06:00" } });
+    for (const time of ["05:00", "09:00", "09:01", "09:30", "10:01", "11:02", "14:59"]) await tickAt(TUESDAY, time);
+    expect(fake.handledChecks).toEqual([true, false, false, true]);
   });
 });

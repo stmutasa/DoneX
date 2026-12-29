@@ -75,6 +75,7 @@ A timed job goes out at its minute, or up to 2 hours late (`CATCH_UP_MINUTES`). 
 10. Gmail scan: hourly (KV `sched.lastGmailScan`) when connected & enabled, not during Bedtime: default search `in:inbox is:unread newer_than:7d -category:promotions -category:social` (`google/queries.ts`) → inbox items → auto-triage each.
 11. Triage: 06:00, 14:00 and 20:00, home (KV `sched.lastTriageSlot`): fetch mail as in 10, then triage up to 30 items that have no suggestion; not during Bedtime.
 12. Texts: forwarded texts are only saved on arrival; at most once an hour, those that came since the last triage run (KV `sched.lastTriageRun`) are triaged together, 30 at most; not during Bedtime.
+    Handled check (`ai/handled.ts`), after 10–12: evidence from the last 14 days (`google/recent.ts`: sent and received mail, new events; ticks by either person; texts) is linked in code to waiting items by thread, person or topic (`lib/handled.ts`). Only items with evidence they weren't judged on yet are asked about, in one call: hourly for the user's own doings and the same thread (KV `sched.lastHandledCheck`), every 5.5 h for anything (KV `inbox.handledCheck`). A verdict must cite a shown line that is later than the item. Triage gets the same evidence.
 
 Jobs 10 and 11 share two alerts a day (`src/lib/alertbudget.ts`).
 All steps are wrapped in try/catch — the loop must never die.
